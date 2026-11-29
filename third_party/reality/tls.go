@@ -272,7 +272,8 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				if (config.MinClientVer == nil || Value(hs.c.ClientVer[:]...) >= Value(config.MinClientVer...)) &&
 					(config.MaxClientVer == nil || Value(hs.c.ClientVer[:]...) <= Value(config.MaxClientVer...)) &&
 					(config.MaxTimeDiff == 0 || time.Since(hs.c.ClientTime).Abs() <= config.MaxTimeDiff) &&
-					(config.ShortIds[hs.c.ClientShortId]) {
+					(config.ShortIds[hs.c.ClientShortId]) &&
+					(config.FirstSeen == nil || config.FirstSeen(hs.clientHello.random, hs.c.ClientTime)) { // fork: a replay goes to the target (FORK.md, 7)
 					hs.c.conn = conn
 				}
 				break

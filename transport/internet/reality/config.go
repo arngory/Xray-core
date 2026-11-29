@@ -60,6 +60,9 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 	for _, shortId := range c.ShortIds {
 		config.ShortIds[*(*[8]byte)(shortId)] = true
 	}
+	if config.MaxTimeDiff > 0 { // fork: one replay cache per listener; without the time check, none (FORK.md, 7)
+		config.FirstSeen = newReplayCache(config.MaxTimeDiff, time.Now).firstSeen
+	}
 	return config
 }
 

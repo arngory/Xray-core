@@ -1,6 +1,6 @@
 # What this fork carries
 
-The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the six changes
+The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the seven changes
 below (branch `raycontrol/v26.11.9`; the first three were written on v26.10.31, branch `raycontrol/v26.10.31`, and
 moved onto v26.11.9 without a conflict), for the exits of raycontrol (`inner` and REALITY). Each is written to be
 rebased: new files where it could be, and in upstream's files only the narrow hooks listed here. A hook is marked
@@ -134,18 +134,18 @@ failed with `payload[0]: 8, padding: -4`; upstream's Xray at `676eaf6` fails the
 the ack (RFC 6066 leaves it to the server; Go's and uTLS's clients never ask for it). Without it REALITY's EncryptedExtensions are empty:
 never longer than the target's, and padded to the target's length as before, so they look the same on the wire.
 
-- `third_party/reality/`: the module at the version upstream's `go.mod` requires, file for file but for the hook,
-  built through a `replace` in `go.mod` (`third_party/README.md`). `infra/vformat/main.go` skips `third_party`, which
-  keeps its module's formatting.
+- `third_party/reality/`: the module at the version upstream's `go.mod` requires, file for file but for the hooks
+  (here and in 7), built through a `replace` in `go.mod` (`third_party/README.md`). `infra/vformat/main.go` skips
+  `third_party`, which keeps its module's formatting.
 - Hook in `third_party/reality/handshake_server_tls13.go`, `sendServerParameters`: the three lines that set
   `encryptedExtensions.serverNameAck` are gone.
 - Tests: `transport/internet/reality/target_test.go` (`go test ./transport/internet/reality/ -run
   TestTargetExtensions`): targets of Go's that ack the name, pick ALPN, or do neither; the last fails without the
   change.
 - A new upstream version that requires another `github.com/xtls/reality`: copy that version over the old one
-  (`go mod download -json github.com/xtls/reality@VERSION` names its directory), put the hook back, and update the
-  table in `third_party/README.md`. If that REALITY no longer acks a name the target did not, drop the copy and
-  the `replace`.
+  (`go mod download -json github.com/xtls/reality@VERSION` names its directory), put the hooks back (this one and
+  7's), and update the table in `third_party/README.md`. If that REALITY no longer acks a name the target did not,
+  drop this hook, and the copy and the `replace` with it once no other hook is left in it.
 
 Upstream's own tests in `proxy/blackhole`, `app/proxyman/outbound` and `core` fail under `-race` with races in the
 tests themselves (as at v26.10.31 and v26.11.9, without the fork's changes in those files); they pass without it.
@@ -184,6 +184,63 @@ Go limit under the cgroup's, the heap grows to the kernel's limit and the kernel
 - Tests: `go test ./common/memlimit/ ./main/ -run 'TestRead|TestLimit|TestGoLimit|TestSetGoLimit|TestMemoryLine'`.
 - Upstream: golang/go#75164 would make the hook unneeded; until Go reads `memory.max` itself, keep it. Keep
   `common/memlimit` the same as niko-server's: a fix in one goes into the other.
+
+## 7. REALITY: a ClientHello it accepted is not accepted again
+
+Why: REALITY takes a ClientHello for a client's by its session id, sealed with an AEAD keyed from ECDH and
+`random[:20]` (the nonce `random[20:]`, the whole handshake message the associated data), then checks the client's time
+against `maxTimeDiff` and its shortId. Nothing remembered the hellos it accepted: within the window a captured hello
+sent again byte for byte was accepted again, and REALITY answered it with a handshake of its own where it relays a
+stranger's hello to the target. The replayer reads nothing from that answer (it has not the client's keys), but it
+learns that the node is REALITY ("replay to distinguish"), and each replay costs the node a handshake (ML-KEM, and the
+ML-DSA-65 signature with `mldsa65Seed`).
+
+- New: `transport/internet/reality/replay.go`, the cache. `GetREALITYConfig` makes one with each config, that is one
+  per listener (`transport/internet/tcp/hub.go`, and XHTTP's and gRPC's): another inbound on the same keys, such as
+  raycontrol's for the previous keys, has its own.
+- Hooks in `third_party/reality/`: in `common.go` the field `Config.FirstSeen`, and the same in `Config.Clone`, so that
+  a clone shares the cache; in `tls.go`, `Server`, `config.FirstSeen(random, ClientTime)` is the last condition of the
+  `if` that accepts a hello, after the AEAD, the version, the time and the shortId, under the lock that block holds
+  (the cache has a lock of its own: that one is the connection's). Only a hello that passed all of them goes into the
+  cache. A hit makes the condition false and the connection takes the path of a hello that failed: to the target,
+  which every connection is mirrored to from its first byte. A hit and a miss do the same work up to there. No later
+  place would do: once the handshake begins, the target's ServerHello has been read.
+- The key is `ClientHello.random[:16]`. A hello that differs from an accepted one in any other byte of the handshake
+  message fails the AEAD, so one that authenticates with the random of an accepted hello is that hello. How the hello
+  is cut into records is not in the message: a key hashed from the bytes on the wire would miss the same hello sent in
+  other records.
+- Buckets by the authenticated ClientTime, W = `maxTimeDiff`: bucket k holds the hellos with k·W <= ClientTime <
+  (k+1)·W, and goes once now > (k+2)·W. A hello passes the time check while |now − ClientTime| <= W, so after it is
+  first accepted it must be remembered for up to 2W, and no hello of bucket k passes after (k+2)·W. Two generations by
+  the time of insertion, turned every W, forget too soon: a client whose clock is 100 s fast (ClientTime = t+100),
+  accepted at t one second before a turn, is replayable at t+150 with W = 120 s, and its generation is gone at t+121.
+  At most three buckets live (now's, the one before and the one after); one that is over goes when the cache is next
+  asked, that is at the next hello that authenticates, without a timer.
+- A bucket holds 32,768 hellos at most; the next one starts it again, empty: refusing instead would let one client
+  with the keys turn every other away. Restarts are counted, and a warning says how many, one line a minute at most,
+  counts only. Three full buckets take 3.4 MiB (`TestReplayCacheMemory`); a listener that never had a client holds an
+  empty map, and one that goes quiet after a busy spell keeps its buckets, up to those 3.4 MiB, until its next client.
+  `firstSeen` takes some 170 ns for a new hello and 65 ns for a replay (`BenchmarkFirstSeen`, a 2.1 GHz Xeon).
+- With `maxTimeDiff` 0, upstream's default, there is no time check and no cache: nothing bounds how long a hello would
+  have to be remembered.
+- No setting, nothing on the wire or in the client changes.
+- What it does not stop:
+  - a restart empties the cache: a hello captured before it can be replayed once within 2W after it;
+  - the clock stepping back: if the node's clock steps back by D after buckets were dropped (a clock that ran ahead
+    is corrected, a VM resumes), hellos from roughly the last D + W can be replayed again, as after a restart;
+  - pre-play: an attacker on the path who holds the client's hello back and sends it first gets REALITY's answer, and
+    the client's own hello, now the replay, lands on the target's site. The cache stops a replay after the original,
+    not one before it;
+  - an overflowed bucket forgets the hellos it held;
+  - a config with `maxTimeDiff` 0.
+- Tests: `transport/internet/reality/replay_test.go` (`go test -race ./transport/internet/reality/ -run Replay`; `-bench
+  FirstSeen`): the fork's client through a proxy that sends its hello to REALITY first, then again on a new connection
+  it joins the client to: the first is REALITY's, the replay goes to the target and the client gets the target's
+  certificate (it succeeds without the hook). Hellos forged from the client's, as the test holds the server's key: a
+  wrong shortId, a failed AEAD and a time past the window never reach the cache; hellos a second or two inside either
+  edge of the window are accepted once; of sixteen copies at once, one. And the cache on a clock of the test's: the
+  clock 100 s fast, the window's edges to the nanosecond, expiry and the memory it frees, overflow and its log line,
+  concurrent calls, no cache without `maxTimeDiff`, a clone's shared.
 
 ## Who pins it
 
