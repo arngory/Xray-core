@@ -604,6 +604,10 @@ type Config struct {
 
 	LimitFallbackUpload   LimitFallback
 	LimitFallbackDownload LimitFallback
+
+	// fork: FirstSeen, when set, is the last check of a ClientHello that authenticated; false (seen before) sends the
+	// connection to the target as a failed authentication does (FORK.md, 7).
+	FirstSeen func(random []byte, clientTime time.Time) bool
 	// [REALITY] SECTION END
 
 	// Rand provides the source of entropy for the connection.
@@ -1059,6 +1063,7 @@ func (c *Config) Clone() *Config {
 		Mldsa65Key:            c.Mldsa65Key,
 		LimitFallbackUpload:   c.LimitFallbackUpload,
 		LimitFallbackDownload: c.LimitFallbackDownload,
+		FirstSeen:             c.FirstSeen, // fork: a clone shares the replay cache (FORK.md, 7)
 		// [REALITY] SECTION END
 		Rand:                                c.Rand,
 		Time:                                c.Time,

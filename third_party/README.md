@@ -6,4 +6,4 @@ a newer version. Each module keeps its own licence files.
 
 | Directory | Module, version | FORK.md |
 |---|---|---|
-| `reality` | `github.com/xtls/reality` `v0.0.0-20261108101329-4bb46b2afd8b` | 4 |
+| `reality` | `github.com/xtls/reality` `v0.0.0-20261108101329-4bb46b2afd8b` | 4, 7 |
