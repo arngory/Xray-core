@@ -215,16 +215,19 @@ ML-DSA-65 signature with `mldsa65Seed`).
   the time of insertion, turned every W, forget too soon: a client whose clock is 100 s fast (ClientTime = t+100),
   accepted at t one second before a turn, is replayable at t+150 with W = 120 s, and its generation is gone at t+121.
   At most three buckets live (now's, the one before and the one after); one that is over goes when the cache is next
-  asked, without a timer.
+  asked, that is at the next hello that authenticates, without a timer.
 - A bucket holds 32,768 hellos at most; the next one starts it again, empty: refusing instead would let one client
   with the keys turn every other away. Restarts are counted, and a warning says how many, one line a minute at most,
-  counts only. Three full buckets take 3.4 MiB (`TestReplayCacheMemory`), an idle listener nothing beyond an empty map;
+  counts only. Three full buckets take 3.4 MiB (`TestReplayCacheMemory`); a listener that never had a client holds an
+  empty map, and one that goes quiet after a busy spell keeps its buckets, up to those 3.4 MiB, until its next client.
   `firstSeen` takes some 170 ns for a new hello and 65 ns for a replay (`BenchmarkFirstSeen`, a 2.1 GHz Xeon).
 - With `maxTimeDiff` 0, upstream's default, there is no time check and no cache: nothing bounds how long a hello would
   have to be remembered.
 - No setting, nothing on the wire or in the client changes.
 - What it does not stop:
   - a restart empties the cache: a hello captured before it can be replayed once within 2W after it;
+  - the clock stepping back: if the node's clock steps back by D after buckets were dropped (a clock that ran ahead
+    is corrected, a VM resumes), hellos from roughly the last D + W can be replayed again, as after a restart;
   - pre-play: an attacker on the path who holds the client's hello back and sends it first gets REALITY's answer, and
     the client's own hello, now the replay, lands on the target's site. The cache stops a replay after the original,
     not one before it;

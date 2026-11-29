@@ -190,19 +190,20 @@ func TestReplayAfterAuthentication(t *testing.T) {
 		}
 		h.wantServer(t, authFailed)
 	}
-	// ClientTime is in whole seconds and now is not: two seconds inside the early edge keep the time check's margin
-	for i, ct := range []int64{now, now - int64(window/time.Second) + 2, now + int64(window/time.Second) - 1} {
-		hello := h.forge(t, ct, h.shortID)
+	// ClientTime is in whole seconds and the clock is not: from now, truncated, two seconds inside the early edge leave
+	// the time check a second's margin, and the late edge itself, now+W, passes while less than 2W has gone by
+	for i, offset := range []int64{0, -int64(window/time.Second) + 2, int64(window / time.Second)} {
+		hello := h.forge(t, time.Now().Unix()+offset, h.shortID)
 		if h.probe(t, hello) {
-			t.Errorf("ClientTime now%+d s: the first is relayed", ct-now)
+			t.Errorf("ClientTime now%+d s: the first is relayed", offset)
 		}
 		h.wantServer(t, "")
 		if !h.probe(t, hello) {
-			t.Errorf("ClientTime now%+d s: the replay is REALITY's", ct-now)
+			t.Errorf("ClientTime now%+d s: the replay is REALITY's", offset)
 		}
 		h.wantServer(t, authFailed)
 		if got, want := calls.Load(), int32(2*(i+1)); got != want {
-			t.Errorf("ClientTime now%+d s: the cache asked %d times, want %d", ct-now, got, want)
+			t.Errorf("ClientTime now%+d s: the cache asked %d times, want %d", offset, got, want)
 		}
 	}
 }
@@ -364,8 +365,8 @@ func TestReplayCacheConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if first.Load() != 1 {
-		t.Errorf("%d calls were first, want 1", first.Load())
+	if first.Load() != 1 || c.hits != 63 {
+		t.Errorf("%d calls were first, %d hits; want 1, 63", first.Load(), c.hits)
 	}
 }
 
