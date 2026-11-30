@@ -235,6 +235,9 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 	if length < 1184+32+16 { // client may send more public keys in the future's version
 		return nil, errors.New("too short length")
 	}
+	if length > maxPfsKeyExchangeLength { // fork (FORK.md, 9)
+		return nil, errors.New("too long length")
+	}
 	encryptedPfsPublicKey := make([]byte, length)
 	if _, err := io.ReadFull(conn, encryptedPfsPublicKey); err != nil {
 		return nil, err
@@ -307,8 +310,8 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 	if _, err := nfsAEAD.Open(encryptedLength[:0], nil, encryptedLength, nil); err != nil {
 		return nil, err
 	}
-	encryptedPadding := make([]byte, DecodeLength(encryptedLength[:2]))
-	if _, err := io.ReadFull(conn, encryptedPadding); err != nil {
+	encryptedPadding, err := readGrowing(conn, DecodeLength(encryptedLength[:2])) // fork (FORK.md, 9)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := nfsAEAD.Open(encryptedPadding[:0], nil, encryptedPadding, nil); err != nil {
@@ -319,4 +322,33 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 		c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, ticket[:]), NewCTR(c.UnitedKey, iv), 0, 0)
 	}
 	return c, nil
+}
+
+// maxPfsKeyExchangeLength is the most the 1-RTT key exchange of a client may be (fork, FORK.md 9). The fork's client
+// sends exactly its ML-KEM-768 encapsulation key (1184 bytes), its X25519 public key (32) and the AEAD's tag (16):
+// client.go's pfsKeyExchangeLength is 18 + 1184 + 32 + 16, and the length it seals is that less the 18 of its own
+// header. Its padding is not in it: it is a record of its own, after the server's hello. Upstream took up to 65,535,
+// for more public keys in a future version, and a client with the link's public key made each stream before its UUID
+// hold 64 KiB, waiting for bytes it never sent.
+const maxPfsKeyExchangeLength = 1184 + 32 + 16
+
+// readGrowing reads n bytes of r into a buffer that grows as they come, doubling from 4 KiB (fork, FORK.md 9): a
+// length the client declares, up to 65,535 for its padding, costs the server what the client sends, not what it
+// declares.
+func readGrowing(r io.Reader, n int) ([]byte, error) {
+	b := make([]byte, 0, min(n, 4096))
+	for len(b) < n {
+		if len(b) == cap(b) {
+			b = append(b, make([]byte, min(n, 2*cap(b))-len(b))...)[:len(b)]
+		}
+		m, err := r.Read(b[len(b):min(n, cap(b))])
+		b = b[:len(b)+m]
+		if err != nil && len(b) < n {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return b, nil
 }

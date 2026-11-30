@@ -131,3 +131,29 @@ func TestXHTTPServerPreAuthExempt(t *testing.T) {
 		}
 	}
 }
+
+func TestXHTTPServerPreAuthCeiling(t *testing.T) {
+	for _, c := range []struct {
+		json          string
+		ceiling, norm int32 // in the protobuf, and normalized
+	}{
+		{`{}`, 0, 2048},
+		{`{"serverPreAuthCeiling": 300}`, 300, 300},
+		{`{"serverPreAuthCeiling": 0}`, -1, 0},
+		{`{"extra": {"serverPreAuthCeiling": 300}}`, 300, 300},
+		{`{"extra": {"serverPreAuthCeiling": 0}}`, -1, 0},
+	} {
+		x, err := buildXHTTP(t, c.json)
+		if err != nil {
+			t.Fatal(c.json, ": ", err)
+		}
+		if x.ServerPreAuthCeiling != c.ceiling || x.GetNormalizedServerPreAuthCeiling() != c.norm {
+			t.Error(c.json, ": ", x.ServerPreAuthCeiling, ", normalized ", x.GetNormalizedServerPreAuthCeiling())
+		}
+	}
+	for _, s := range []string{`{"serverPreAuthCeiling": -1}`, `{"extra": {"serverPreAuthCeiling": -1}}`} {
+		if _, err := buildXHTTP(t, s); err == nil || !strings.Contains(err.Error(), "serverPreAuthCeiling") {
+			t.Error(s, ": ", err)
+		}
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -560,4 +561,537 @@ func TestPreAuthExempt(t *testing.T) {
 	}
 	receive(t, conns)
 	receive(t, conns)
+}
+
+// holdingHandler is a handler of config whose streams wait until they are
+// closed or their request ends; open serves one in the background.
+func holdingHandler(t *testing.T, config *Config) (h *requestHandler, open func(ctx context.Context, remoteAddr string) (code int, conn stat.Connection, end func())) {
+	conns := make(chan stat.Connection, 1)
+	h = newTestHandler(config, func(c stat.Connection) { conns <- c })
+	return h, func(ctx context.Context, remoteAddr string) (int, stat.Connection, func()) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(ctx)
+		req := newTestRequest(ctx, config, "POST", "", "", strings.NewReader("x"))
+		req.RemoteAddr = remoteAddr
+		w := httptest.NewRecorder()
+		returned := make(chan struct{})
+		go func() {
+			h.ServeHTTP(w, req)
+			close(returned)
+		}()
+		select {
+		case c := <-conns:
+			end := func() { cancel(); <-returned }
+			t.Cleanup(end)
+			return w.Code, c, end
+		case <-returned:
+			cancel()
+			return w.Code, nil, func() {}
+		case <-time.After(5 * time.Second):
+			t.Fatal("neither taken nor refused")
+			return 0, nil, nil
+		}
+	}
+}
+
+// TestPreAuthCeiling: the streams of a listener that wait for their UUID, from
+// all its connections and sources, are at most serverPreAuthCeiling.
+func TestPreAuthCeiling(t *testing.T) {
+	for _, c := range []struct{ setting, want int32 }{{0, preAuthCeiling}, {5, 5}, {-1, 0}} {
+		if got := (&Config{ServerPreAuthCeiling: c.setting}).GetNormalizedServerPreAuthCeiling(); got != c.want {
+			t.Error("serverPreAuthCeiling ", c.setting, ": ", got)
+		}
+	}
+
+	const ceiling = 5
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: ceiling}
+	h, open := holdingHandler(t, config)
+	source := func(i int) string { return fmt.Sprint("192.0.2.", i, ":1000") }
+
+	// Six sources, a stream each, each within its bucket: one 429.
+	var taken []stat.Connection
+	var ends []func()
+	refused := 0
+	for i := range ceiling + 1 {
+		code, conn, end := open(context.Background(), source(i))
+		switch code {
+		case http.StatusOK:
+			taken, ends = append(taken, conn), append(ends, end)
+		case http.StatusTooManyRequests:
+			refused++
+		default:
+			t.Fatal("stream ", i, ": ", code)
+		}
+	}
+	if len(taken) != ceiling || refused != 1 || h.preAuthWaiting.Load() != ceiling {
+		t.Fatal(len(taken), " taken, ", refused, " refused, ", h.preAuthWaiting.Load(), " waiting")
+	}
+	// A request without a source has no bucket, and is under the ceiling too.
+	if code, _, _ := open(context.Background(), "@"); code != http.StatusTooManyRequests {
+		t.Fatal("without a source, at the ceiling: ", code)
+	}
+
+	next := 100
+	openOne := func() int {
+		next++
+		code, _, _ := open(context.Background(), source(next))
+		return code
+	}
+	// Once its user is found, a stream leaves its place to another; twice is once.
+	taken[0].(interface{ Authenticated() }).Authenticated()
+	taken[0].(interface{ Authenticated() }).Authenticated()
+	if a, b := openOne(), openOne(); a != http.StatusOK || b != http.StatusTooManyRequests {
+		t.Fatal("after one is authenticated: ", a, " ", b)
+	}
+	// A stream that ends before its UUID leaves its place; an authenticated one
+	// that ends gives no more.
+	ends[0]()
+	ends[1]()
+	if a, b := openOne(), openOne(); a != http.StatusOK || b != http.StatusTooManyRequests {
+		t.Fatal("after two ended: ", a, " ", b)
+	}
+	// A stream closed by the inbound, before its UUID, too.
+	taken[2].Close()
+	for deadline := time.Now().Add(5 * time.Second); h.preAuthWaiting.Load() == ceiling; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a closed stream holds its place")
+		}
+	}
+	if a, b := openOne(), openOne(); a != http.StatusOK || b != http.StatusTooManyRequests {
+		t.Fatal("after one is closed: ", a, " ", b)
+	}
+
+	// Off: no ceiling.
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: -1}
+	h, open = holdingHandler(t, config)
+	for i := range preAuthCeiling + 10 {
+		if code, _, _ := open(context.Background(), source(i%250)); code != http.StatusOK {
+			t.Fatal("without a ceiling, stream ", i, ": ", code)
+		}
+	}
+	if h.preAuthWaiting.Load() != 0 {
+		t.Fatal("counted without a ceiling: ", h.preAuthWaiting.Load())
+	}
+
+	// Over h2c: one listener, its connections together; all of them from
+	// 127.0.0.1, whose share of 12 is 3.
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 12}
+	conns, dial := listenH2C(t, config)
+	a, b := dial(), dial()
+	for i, c := range []struct {
+		cc   *http2.ClientConn
+		want int
+	}{{a, http.StatusOK}, {a, http.StatusOK}, {b, http.StatusOK}, {b, http.StatusTooManyRequests}, {a, http.StatusTooManyRequests}} {
+		if got := openStreams(t, c.cc, config, 1); got[c.want] != 1 {
+			t.Fatal("over h2c, stream ", i, ": ", got)
+		}
+	}
+	held := receive(t, conns)
+	receive(t, conns)
+	receive(t, conns)
+	held.(interface{ Authenticated() }).Authenticated()
+	if got := openStreams(t, dial(), config, 2); got[http.StatusOK] != 1 || got[http.StatusTooManyRequests] != 1 {
+		t.Fatal("over h2c, after one is authenticated: ", got)
+	}
+}
+
+// shareOf is what the source of remoteAddr holds of h's ceiling.
+func shareOf(h *requestHandler, remoteAddr string) int32 {
+	key, _ := sourceKey(remoteAddr)
+	_, exempt, _ := h.buckets.source(remoteAddr)
+	shares := h.sharesOf(exempt)
+	shares.mu.Lock()
+	defer shares.mu.Unlock()
+	return shares.n[key]
+}
+
+// TestPreAuthShare: a source holds at most a quarter of the ceiling, an exempt
+// one half, while the others still get in; by IPv4 address or IPv6 /64.
+func TestPreAuthShare(t *testing.T) {
+	for _, c := range []struct {
+		ceiling int32
+		exempt  bool
+		want    int32
+	}{{2048, false, 512}, {2048, true, 1024}, {12, false, 3}, {12, true, 6}, {2, false, 1}, {1, true, 1}} {
+		if got := preAuthShare(c.ceiling, c.exempt); got != c.want {
+			t.Error("share of ", c.ceiling, ", exempt ", c.exempt, ": ", got)
+		}
+	}
+
+	config := &Config{
+		Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 12,
+		ServerPreAuthExempt: []string{"198.51.100.0/24"},
+	}
+	h, open := holdingHandler(t, config)
+	connCtx := preAuthConnContext(context.Background(), nil)
+	conn := connCtx.Value(preAuthConnKey{}).(*preAuthConn)
+	taken := func(remoteAddr string, n int) (k int, first stat.Connection, end func()) {
+		for range n {
+			code, c, e := open(connCtx, remoteAddr)
+			if code == http.StatusOK {
+				if k++; first == nil {
+					first, end = c, e
+				}
+			}
+		}
+		return k, first, end
+	}
+	// A source: 3 of 12, its buckets' token and its connection's place given back
+	// when refused.
+	key, _ := sourceKey("192.0.2.1:1")
+	got, first, _ := taken("192.0.2.1:1", 5)
+	if got != 3 || shareOf(h, "192.0.2.1:2") != 3 || h.preAuthWaiting.Load() != 3 || conn.n.Load() != 3 ||
+		h.buckets.normal.cur[key].tokens < preAuthBurst-4 {
+		t.Fatal("one source: ", got, " taken, ", shareOf(h, "192.0.2.1:2"), " counted, ", h.preAuthWaiting.Load(),
+			" waiting, ", conn.n.Load(), " places, ", h.buckets.normal.cur[key].tokens, " tokens")
+	}
+	// IPv6 by /64.
+	got, _, end := taken("[2001:db8::1]:1", 2)
+	if got != 2 {
+		t.Fatal("IPv6: ", got)
+	}
+	if got, _, _ := taken("[2001:db8::ffff:1]:1", 2); got != 1 {
+		t.Fatal("the same /64: ", got)
+	}
+	// An exempt source: 6.
+	if got, _, _ := taken("198.51.100.7:1", 8); got != 6 {
+		t.Fatal("an exempt source: ", got)
+	}
+	// The ceiling is full: the others are refused by it, not by a share.
+	if h.preAuthWaiting.Load() != 12 {
+		t.Fatal(h.preAuthWaiting.Load(), " waiting")
+	}
+	if got, _, _ := taken("192.0.2.9:1", 1); got != 0 {
+		t.Fatal("at the ceiling: ", got)
+	}
+	// Its stream gone, a source has its place again; then another source too.
+	first.(interface{ Authenticated() }).Authenticated()
+	if got, _, _ := taken("192.0.2.1:1", 2); got != 1 {
+		t.Fatal("after one is authenticated: ", got)
+	}
+	end()
+	if shareOf(h, "[2001:db8::]:1") != 2 {
+		t.Fatal("the /64 holds ", shareOf(h, "[2001:db8::]:1"))
+	}
+	if got, _, _ := taken("192.0.2.9:1", 2); got != 1 {
+		t.Fatal("another source, after one ended: ", got)
+	}
+
+	// Without a source, no share; with the ceiling off, none either.
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 12}
+	h, open = holdingHandler(t, config)
+	for i := range 12 {
+		if code, _, _ := open(context.Background(), "@"); code != http.StatusOK {
+			t.Fatal("without a source, stream ", i, ": ", code)
+		}
+	}
+	if len(h.preAuthShares[0].n)+len(h.preAuthShares[1].n) != 0 {
+		t.Fatal("counted without a source")
+	}
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: -1}
+	h, open = holdingHandler(t, config)
+	for i := range 20 {
+		if code, _, _ := open(context.Background(), "192.0.2.1:1"); code != http.StatusOK {
+			t.Fatal("without a ceiling, stream ", i, ": ", code)
+		}
+	}
+	if len(h.preAuthShares[0].n)+len(h.preAuthShares[1].n) != 0 {
+		t.Fatal("counted without a ceiling")
+	}
+}
+
+// TestPreAuthShareExemptApart: an exempt address and the others of its /64
+// count apart, each to its own share, whichever comes first.
+func TestPreAuthShareExemptApart(t *testing.T) {
+	for _, exemptFirst := range []bool{true, false} {
+		config := &Config{
+			Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 12,
+			ServerPreAuthExempt: []string{"2001:db8::1/128"},
+		}
+		_, open := holdingHandler(t, config)
+		taken := func(remoteAddr string) (k int) {
+			for range 8 {
+				if code, _, _ := open(context.Background(), remoteAddr); code == http.StatusOK {
+					k++
+				}
+			}
+			return k
+		}
+		var relay, neighbour int
+		if exemptFirst {
+			relay, neighbour = taken("[2001:db8::1]:1"), taken("[2001:db8::2]:1")
+		} else {
+			neighbour, relay = taken("[2001:db8::2]:1"), taken("[2001:db8::1]:1")
+		}
+		if relay != 6 || neighbour != 3 {
+			t.Fatal("exempt first ", exemptFirst, ": the relay took ", relay, ", its neighbour ", neighbour)
+		}
+	}
+}
+
+// TestPreAuthCeilingPROXY: over h2c behind PROXY, streams of four sources
+// from their connections: the listener's ceiling of 3 refuses the fourth,
+// which its share (1 of 3) would not.
+func TestPreAuthCeilingPROXY(t *testing.T) {
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 3}
+	dir, err := os.MkdirTemp("", "xs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "xhttp.sock")
+	ln, err := ListenXH(context.Background(), net.DomainAddress(path), 0, &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: config,
+		SocketSettings:   &internet.SocketConfig{AcceptProxyProtocol: true},
+	}, func(c stat.Connection) {}) // silent: each holds its place
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	h := ln.(*Listener).server.Handler.(*requestHandler)
+	dial := func(source string) *http2.ClientConn {
+		raw, err := gonet.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		src, _ := gonet.ResolveTCPAddr("tcp", source)
+		dst, _ := gonet.ResolveTCPAddr("tcp", "198.51.100.1:443")
+		if _, err := proxyproto.HeaderProxyFromAddrs(2, src, dst).WriteTo(raw); err != nil {
+			t.Fatal(err)
+		}
+		cc, err := (&http2.Transport{AllowHTTP: true}).NewClientConn(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cc
+	}
+	for i := range 4 {
+		want := http.StatusOK
+		if i == 3 {
+			want = http.StatusTooManyRequests
+		}
+		if got := openStreams(t, dial(fmt.Sprint("192.0.2.", i+1, ":1000")), config, 1); got[want] != 1 {
+			t.Fatal("source ", i+1, ": ", got)
+		}
+	}
+	if n := h.preAuthWaiting.Load(); n != 3 {
+		t.Fatal(n, " waiting")
+	}
+}
+
+// TestPreAuthShareTable: the table of shares holds a source while it has a
+// stream that waits, and preAuthSources at most: a source new to a full table
+// is over its share.
+func TestPreAuthShareTable(t *testing.T) {
+	var s preAuthShares
+	key := func(i int) [16]byte {
+		k, _ := sourceKey(fmt.Sprintf("10.%d.%d.%d:1", i>>16, i>>8&255, i&255))
+		return k
+	}
+	for i := range preAuthSources {
+		if !s.take(key(i), 2) {
+			t.Fatal("source ", i, " refused")
+		}
+	}
+	if s.take(key(preAuthSources), 2) {
+		t.Fatal("a source past a full table")
+	}
+	if len(s.n) != preAuthSources {
+		t.Fatal(len(s.n), " sources")
+	}
+	// One there still takes its share, and no more.
+	if !s.take(key(0), 2) || s.take(key(0), 2) {
+		t.Fatal("a source in a full table")
+	}
+	// At 0 a source goes, and leaves its room.
+	s.release(key(1))
+	if len(s.n) != preAuthSources-1 || !s.take(key(preAuthSources), 2) {
+		t.Fatal("after one went: ", len(s.n))
+	}
+	s.release(key(0))
+	s.release(key(0))
+	s.release(key(preAuthSources))
+	for i := 2; i < preAuthSources; i++ {
+		s.release(key(i))
+	}
+	if len(s.n) != 0 {
+		t.Fatal(len(s.n), " sources left")
+	}
+}
+
+// TestPreAuthCeilingTakesNothing: a stream refused by the ceiling takes no
+// token of its bucket, no place of its connection and none of its source's
+// share; one refused by its connection, its share or its bucket takes no
+// place under the ceiling, and none of its share.
+func TestPreAuthCeilingTakesNothing(t *testing.T) {
+	config := &Config{
+		Path: "/sh", Mode: "stream-one",
+		ServerPreAuthCeiling: 2, ServerPreAuthStreams: 3, ServerPreAuthRate: 1, ServerPreAuthBurst: 3,
+	}
+	h, open := holdingHandler(t, config)
+	now := time.Unix(1_000_000, 0)
+	h.buckets.normal.now = func() time.Time { return now }
+	connCtx := preAuthConnContext(context.Background(), nil)
+	conn := connCtx.Value(preAuthConnKey{}).(*preAuthConn)
+	const src = "192.0.2.1:1000"
+	key, _ := sourceKey(src)
+	tokens := func() float64 { return h.buckets.normal.cur[key].tokens }
+
+	_, first, _ := open(connCtx, src)
+	open(connCtx, "192.0.2.2:1000")
+	if conn.n.Load() != 2 || tokens() != 2 || shareOf(h, src) != 1 {
+		t.Fatal("two taken: ", conn.n.Load(), " places, ", tokens(), " tokens, ", shareOf(h, src), " of the share")
+	}
+	if code, _, _ := open(connCtx, src); code != http.StatusTooManyRequests {
+		t.Fatal("past the ceiling: ", code)
+	}
+	if conn.n.Load() != 2 || tokens() != 2 || h.preAuthWaiting.Load() != 2 || shareOf(h, src) != 1 {
+		t.Fatal("refused by the ceiling, it took: ", conn.n.Load(), " places, ", tokens(), " tokens left, ",
+			h.preAuthWaiting.Load(), " waiting, ", shareOf(h, src), " of the share")
+	}
+	// The token it did not take is there for the next.
+	first.(interface{ Authenticated() }).Authenticated()
+	if code, _, _ := open(connCtx, src); code != http.StatusOK || tokens() != 1 {
+		t.Fatal("the next: ", code, ", ", tokens(), " tokens")
+	}
+
+	// Refused by its connection or its bucket, it gives back its place under
+	// the ceiling.
+	config = &Config{
+		Path: "/sh", Mode: "stream-one",
+		ServerPreAuthCeiling: 10, ServerPreAuthStreams: 1, ServerPreAuthRate: 1, ServerPreAuthBurst: 1,
+	}
+	h, open = holdingHandler(t, config)
+	h.buckets.normal.now = func() time.Time { return now }
+	connCtx = preAuthConnContext(context.Background(), nil)
+	open(connCtx, "192.0.2.1:1000")
+	if code, _, _ := open(connCtx, "192.0.2.2:1000"); code != http.StatusTooManyRequests || h.preAuthWaiting.Load() != 1 {
+		t.Fatal("refused by its connection: ", code, ", ", h.preAuthWaiting.Load(), " waiting")
+	}
+	if code, _, _ := open(context.Background(), "192.0.2.1:2000"); code != http.StatusTooManyRequests ||
+		h.preAuthWaiting.Load() != 1 || shareOf(h, "192.0.2.1:1") != 1 {
+		t.Fatal("refused by its bucket: ", code, ", ", h.preAuthWaiting.Load(), " waiting, ", shareOf(h, "192.0.2.1:1"),
+			" of the share")
+	}
+
+	// Refused by its share (a quarter of 4, 1), it gives back its places: of its
+	// connection and under the ceiling; and takes no token.
+	config = &Config{
+		Path: "/sh", Mode: "stream-one",
+		ServerPreAuthCeiling: 4, ServerPreAuthStreams: 3, ServerPreAuthRate: 1, ServerPreAuthBurst: 3,
+	}
+	h, open = holdingHandler(t, config)
+	h.buckets.normal.now = func() time.Time { return now }
+	connCtx = preAuthConnContext(context.Background(), nil)
+	conn = connCtx.Value(preAuthConnKey{}).(*preAuthConn)
+	open(connCtx, src)
+	if code, _, _ := open(connCtx, src); code != http.StatusTooManyRequests || conn.n.Load() != 1 ||
+		h.preAuthWaiting.Load() != 1 || shareOf(h, src) != 1 || tokens() != 2 {
+		t.Fatal("refused by its share: ", code, ", ", conn.n.Load(), " places, ", h.preAuthWaiting.Load(), " waiting, ",
+			shareOf(h, src), " of the share, ", tokens(), " tokens")
+	}
+}
+
+// TestPreAuthCeilingRace: streams that open, authenticate (once, twice, at
+// once), close and end, all at once: the count of the listener, of each
+// connection and of each source is never below 0 nor above its limit, and
+// ends at 0.
+func TestPreAuthCeilingRace(t *testing.T) {
+	const ceiling, perConn = 16, 4
+	config := &Config{
+		Path: "/sh", Mode: "stream-one",
+		ServerPreAuthCeiling: ceiling, ServerPreAuthStreams: perConn, ServerPreAuthRate: -1,
+	}
+	var ops atomic.Int64
+	h := newTestHandler(config, func(c stat.Connection) {
+		auth := c.(interface{ Authenticated() }).Authenticated
+		switch ops.Add(1) % 5 {
+		case 0: // authenticated, then closed
+			go func() { auth(); c.Close() }()
+		case 1: // closed, then authenticated
+			go func() { c.Close(); auth() }()
+		case 2: // authenticated twice at once, and closed
+			go auth()
+			go auth()
+			go c.Close()
+		case 3: // closed: it ends before its UUID
+			go c.Close()
+		case 4: // left to its request's end, then authenticated
+			go func() { time.Sleep(time.Millisecond); auth() }()
+		}
+	})
+	conns := make([]*preAuthConn, 8)
+	ctxs := make([]context.Context, len(conns))
+	for i := range ctxs {
+		ctxs[i] = preAuthConnContext(context.Background(), nil)
+		conns[i] = ctxs[i].Value(preAuthConnKey{}).(*preAuthConn)
+	}
+
+	stop := make(chan struct{})
+	var bad atomic.Value
+	var checks sync.WaitGroup
+	checks.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if n := h.preAuthWaiting.Load(); n < 0 || n > ceiling {
+				bad.Store(fmt.Sprint(n, " waiting on the listener"))
+			}
+			for _, c := range conns {
+				if n := c.n.Load(); n < 0 {
+					bad.Store(fmt.Sprint(n, " waiting on a connection"))
+				}
+			}
+			h.preAuthShares[0].mu.Lock()
+			for _, n := range h.preAuthShares[0].n {
+				if n < 1 || n > ceiling/preAuthShareDivisor {
+					bad.Store(fmt.Sprint(n, " waiting of a source"))
+				}
+			}
+			h.preAuthShares[0].mu.Unlock()
+		}
+	})
+
+	var codes [600]atomic.Int64
+	var wg sync.WaitGroup
+	for g := range 32 {
+		wg.Go(func() {
+			for i := range 300 {
+				ctx, cancel := context.WithTimeout(ctxs[(g+i)%len(ctxs)], time.Duration(i%3)*time.Millisecond+time.Millisecond)
+				req := newTestRequest(ctx, config, "POST", "", "", strings.NewReader("x"))
+				req.RemoteAddr = fmt.Sprint("192.0.2.", g%6, ":1000") // 6 sources, of 4 each
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				cancel()
+				codes[w.Code].Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	time.Sleep(50 * time.Millisecond) // the last Authenticated
+	close(stop)
+	checks.Wait()
+	if v := bad.Load(); v != nil {
+		t.Fatal(v)
+	}
+	if n := h.preAuthWaiting.Load(); n != 0 {
+		t.Fatal(n, " waiting on the listener at the end")
+	}
+	for i, c := range conns {
+		if n := c.n.Load(); n != 0 {
+			t.Fatal(n, " waiting on connection ", i, " at the end")
+		}
+	}
+	if len(h.preAuthShares[0].n) != 0 {
+		t.Fatal(h.preAuthShares[0].n, " waiting of sources at the end")
+	}
+	if codes[http.StatusOK].Load() == 0 || codes[http.StatusTooManyRequests].Load() == 0 {
+		t.Fatal(codes[http.StatusOK].Load(), " taken, ", codes[http.StatusTooManyRequests].Load(), " refused")
+	}
+	t.Log(codes[http.StatusOK].Load(), " taken, ", codes[http.StatusTooManyRequests].Load(), " refused")
 }

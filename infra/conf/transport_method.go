@@ -298,6 +298,7 @@ type SplitHTTPConfig struct {
 	ServerPreAuthExempt      []string          `json:"serverPreAuthExempt"`      // fork
 	ServerPreAuthExemptRate  *int32            `json:"serverPreAuthExemptRate"`  // fork
 	ServerPreAuthExemptBurst *int32            `json:"serverPreAuthExemptBurst"` // fork
+	ServerPreAuthCeiling     *int32            `json:"serverPreAuthCeiling"`     // fork
 	Xmux                     XmuxConfig        `json:"xmux"`
 	DownloadSettings         *StreamConfig     `json:"downloadSettings"`
 	H2Params                 json.RawMessage   `json:"h2Params"`
@@ -500,6 +501,10 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	serverPreAuthCeiling, err := preAuth("serverPreAuthCeiling", c.ServerPreAuthCeiling)
+	if err != nil {
+		return nil, err
+	}
 	var serverPreAuthExempt []string
 	if len(c.ServerPreAuthExempt) > 0 {
 		prefixes, err := splithttp.ParsePreAuthExempt(c.ServerPreAuthExempt)
@@ -561,6 +566,7 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 		ServerPreAuthExempt:      serverPreAuthExempt,
 		ServerPreAuthExemptRate:  serverPreAuthExemptRate,
 		ServerPreAuthExemptBurst: serverPreAuthExemptBurst,
+		ServerPreAuthCeiling:     serverPreAuthCeiling,
 		SessionIDTable:           c.SessionIDTable,
 		SessionIDLength:          newRangeConfig(c.SessionIDLength),
 		H2Params:                 c.H2Params,
