@@ -270,8 +270,10 @@ the client no handshake.
   negative refused): the `IdleTimeout` of the server's `http.Server`, for h2 and HTTP/1.1, not h3 (QUIC has its own,
   `quicParams`). Hooks: `serverIdleTimeout = 31` in `transport/internet/splithttp/config.proto` (`config.pb.go`
   generated, `go run ./infra/vprotogen/main.go -pwd .`); the field, its check and its copy in
-  `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. raycontrol sets 300, as the
-  `ConnIdleTimeout` of Xray's client.
+  `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. The default stays `0`. A value set
+  should be above the 300 s `ConnIdleTimeout` of Xray's client (`common/net/net.go`), so that the idle client closes
+  first: at the same value the server's GOAWAY can meet a `stream-one` request the client just opened on a reused
+  connection, which it cannot retry (its body is a pipe). raycontrol's `xhttp-a-v1` §9 proposes 600 s.
 - **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead
   of a panic at each session the server makes (the session's channel is made with that length).
 

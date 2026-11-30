@@ -26,12 +26,12 @@ func buildXHTTP(t *testing.T, s string) (*splithttp.Config, error) {
 }
 
 func TestXHTTPServerIdleTimeout(t *testing.T) {
-	for _, s := range []string{`{"serverIdleTimeout": 300}`, `{"extra": {"serverIdleTimeout": 300}}`} {
+	for _, s := range []string{`{"serverIdleTimeout": 600}`, `{"extra": {"serverIdleTimeout": 600}}`} {
 		c, err := buildXHTTP(t, s)
 		if err != nil {
 			t.Fatal(s, ": ", err)
 		}
-		if c.ServerIdleTimeout != 300 {
+		if c.ServerIdleTimeout != 600 {
 			t.Error(s, ": serverIdleTimeout ", c.ServerIdleTimeout)
 		}
 	}
