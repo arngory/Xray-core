@@ -63,7 +63,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # fork: macOS deferred (FORK.md, CI): its runners keep not showing up.
+        os: [windows-latest, ubuntu-latest]
     steps:
       - name: Checkout codebase
         uses: actions/checkout@v7
