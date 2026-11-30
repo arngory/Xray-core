@@ -301,10 +301,15 @@ no handshake.
     by the address of `request.RemoteAddr` (the connection's, PROXY's when the listener takes it; never
     `X-Forwarded-For`, which a client writes), an IPv4 address or an IPv6 /64. The buckets of a listener are kept in two
     generations of 65,536 sources at most, turned when the newer is full or a generation old (a minute, or the time an
-    empty bucket takes to fill if longer); a source forgotten has a full bucket, as it would have had anyway. A request
-    without a source has no bucket, and keeps the limit of its connection: a unix socket without PROXY
-    (`internet.UnixConnWrapper` gives `0.0.0.0:0`), `@`, empty, an unspecified address. One bucket for all of them would
-    throttle every client behind them together.
+    empty bucket takes to fill if longer). A source forgotten because its generation aged out has a full bucket, as it
+    would have had anyway. One forgotten because a generation filled up gets a full bucket it would not have had: a
+    client that cycles through more than 2 × 65,536 sources within a generation resets every bucket, its own among them,
+    and its key per /64 lets one IPv6 /48 hold 65,536 buckets. There is no ceiling per /48, nor one for the whole
+    listener, yet (`xhttp-a-v1` §9 leaves the share of the table per /64 to a later refinement); the per-connection
+    limit and the budget of VLESS Encryption (§9) bound what such a client holds. A request without a source has no
+    bucket, and keeps the limit of its connection: a unix socket without PROXY (`internet.UnixConnWrapper` gives
+    `0.0.0.0:0`), `@`, empty, an unspecified address. One bucket for all of them would throttle every client behind them
+    together.
 
   Past either it is answered `429`, with the headers and padding of any response, and nothing else is done. Go's h2 ends
   that response with its HEADERS and then resets the stream with `NO_ERROR`, as for any complete response whose request
