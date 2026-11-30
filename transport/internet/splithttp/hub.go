@@ -366,7 +366,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		if sessionId == "" {
 			var ok bool
 			if authenticated, ok = h.admitPreAuth(request); !ok {
-				errors.LogInfo(context.Background(), "too many streams before their UUID from ", request.RemoteAddr)
+				errors.LogInfo(context.Background(), "too many streams before their UUID: 429")
 				writer.WriteHeader(http.StatusTooManyRequests)
 				return
 			}
