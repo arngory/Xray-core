@@ -12,6 +12,8 @@ type splitConn struct {
 	remoteAddr net.Addr
 	localAddr  net.Addr
 	onClose    func()
+	// fork: the deadlines of a stream-one connection on the server, its stream's; nil elsewhere (FORK.md, 8).
+	deadlines *streamDeadlines
 }
 
 func (c *splitConn) Write(b []byte) (int, error) {
@@ -49,16 +51,25 @@ func (c *splitConn) RemoteAddr() net.Addr {
 }
 
 func (c *splitConn) SetDeadline(t time.Time) error {
+	if c.deadlines != nil { // fork
+		return c.deadlines.set(t, true, true)
+	}
 	// TODO cannot do anything useful
 	return nil
 }
 
 func (c *splitConn) SetReadDeadline(t time.Time) error {
+	if c.deadlines != nil { // fork
+		return c.deadlines.set(t, true, false)
+	}
 	// TODO cannot do anything useful
 	return nil
 }
 
 func (c *splitConn) SetWriteDeadline(t time.Time) error {
+	if c.deadlines != nil { // fork
+		return c.deadlines.set(t, false, true)
+	}
 	// TODO cannot do anything useful
 	return nil
 }

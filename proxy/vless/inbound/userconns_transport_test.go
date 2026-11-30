@@ -49,35 +49,10 @@ func testTransports(t *testing.T) []testTransport {
 		return &internet.UnixListenerWrapper{UnixListener: ln.(*gonet.UnixListener)}
 	}
 
-	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
-	certPEM, keyPEM := ct.ToPEM()
-	keyPair, err := gotls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tlsConfig := &gotls.Config{Certificates: []gotls.Certificate{keyPair}, MinVersion: gotls.VersionTLS13}
-
-	// REALITY borrows the handshake of a real TLS 1.3 server: a local one.
-	dest := startTLSServer(t, tlsConfig)
-	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	shortID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	realityServer := (&reality.Config{
-		Dest:        dest,
-		Type:        "tcp",
-		ServerNames: []string{"localhost"},
-		PrivateKey:  privateKey.Bytes(),
-		ShortIds:    [][]byte{shortID},
-	}).GetREALITYConfig()
+	tlsConfig := newTLSConfig(t)
+	realityServerConfig, realityClient := newREALITY(t, tlsConfig)
+	realityServer := realityServerConfig.GetREALITYConfig()
 	goreality.DetectPostHandshakeRecordsLens(realityServer) // as the listener does
-	realityClient := &reality.Config{
-		ServerName:  "localhost",
-		Fingerprint: "chrome",
-		PublicKey:   privateKey.PublicKey().Bytes(),
-		ShortId:     shortID,
-	}
 
 	return []testTransport{
 		{name: "tcp", listen: listenTCP, raw: "*net.TCPConn"},
@@ -102,6 +77,42 @@ func testTransports(t *testing.T) []testTransport {
 			raw: "*net.TCPConn",
 		},
 	}
+}
+
+// newTLSConfig is the configuration of a TLS 1.3 server for localhost.
+func newTLSConfig(t *testing.T) *gotls.Config {
+	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
+	certPEM, keyPEM := ct.ToPEM()
+	keyPair, err := gotls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &gotls.Config{Certificates: []gotls.Certificate{keyPair}, MinVersion: gotls.VersionTLS13}
+}
+
+// newREALITY returns both sides of REALITY, which borrows the handshake of a
+// real TLS 1.3 server: a local one, of tlsConfig.
+func newREALITY(t *testing.T, tlsConfig *gotls.Config) (server, client *reality.Config) {
+	dest := startTLSServer(t, tlsConfig)
+	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	server = &reality.Config{
+		Dest:        dest,
+		Type:        "tcp",
+		ServerNames: []string{"localhost"},
+		PrivateKey:  privateKey.Bytes(),
+		ShortIds:    [][]byte{shortID},
+	}
+	client = &reality.Config{
+		ServerName:  "localhost",
+		Fingerprint: "chrome",
+		PublicKey:   privateKey.PublicKey().Bytes(),
+		ShortId:     shortID,
+	}
+	return server, client
 }
 
 // startTLSServer runs a TLS server that completes handshakes and reads until

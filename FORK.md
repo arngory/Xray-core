@@ -163,7 +163,7 @@ conntrack entries no limit counts, since conn-limit counts a connection only onc
   holds the server's padding waits of VLESS Encryption too: that matters only with a handshake timeout of a few
   seconds or less, not with the default.
 - Tests: `proxy/vless/inbound/deadline_test.go` (`go test ./proxy/vless/inbound/ -run
-  TestEncryptionHandshakeDeadline`): over raw TCP, unix, TLS and REALITY, a client that sends nothing is dropped at
+  TestEncryptionHandshakeDeadline`): over raw TCP, unix, TLS and REALITY (and XHTTP, §8), a client that sends nothing is dropped at
   the deadline; it hangs without the change. `transport/internet/reality/target_test.go`, `TestServerNameNotListed`:
   the right keys with an SNI not in `serverNames` go to the target: §4 leaves that check as it was.
 - Upstream: the same change fits upstream as it is; until it takes it, keep the hook.
@@ -255,13 +255,28 @@ the client no handshake.
   closed it, since nothing wakes a read from the session's queue. Hook in `transport/internet/splithttp/hub.go`,
   `ServeHTTP`: with `mode: "stream-one"`, a request with a session id or a seq is answered `400` before
   `upsertSession`. Other modes, `auto` among them, are as upstream has them.
+- **A stream of `stream-one` has the deadlines of its stream.** `splitConn`'s deadlines did nothing, so §5's deadline
+  did not reach a stream of XHTTP: a client past REALITY that opened streams and sent nothing more held each until it
+  closed it. New: `transport/internet/splithttp/deadline.go`, the deadlines of a server's `stream-one` connection
+  through `http.ResponseController`: for h2 those of the stream (a read deadline fails the read of the request's
+  body; a write deadline resets the stream), for HTTP/1.1 the connection's, for h3 the QUIC stream's. They are set
+  only until `ServeHTTP` returns (a `ResponseWriter` is not to be used after; h2's would panic), and fail after.
+  Hooks: in `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP`
+  sets the field for a request without a session. A stream of another mode reads its session's queue, which no
+  deadline wakes: its deadlines do nothing, as before.
 
 ### Tests
 
-`go test -race ./transport/internet/splithttp/ -run StreamOne`
+`go test -race ./transport/internet/splithttp/ -run StreamOne`, `go test -race ./proxy/vless/inbound/ -run
+TestEncryptionHandshakeDeadline`
 
 - `streamone_test.go`: POST and GET with a session id, with a seq and without: `400`, no session, no goroutine, nothing
   given to the inbound; a request of `stream-one` is taken. It fails without the hook.
+- `splithttp/deadline_test.go`: over h2c, a read deadline ends the read, a cleared one does not; once the stream is
+  over, the deadlines fail (without that guard, h2 panics).
+- `proxy/vless/inbound/deadline_test.go`: §5's test over XHTTP in `stream-one` over REALITY too
+  (`xhttp_test.go`): a client past REALITY that opens a stream and sends nothing is dropped at the deadline, its
+  stream closed. It hangs without the hooks.
 
 Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
 TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this section's changes.

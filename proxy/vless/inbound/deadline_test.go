@@ -1,6 +1,6 @@
 package inbound
 
-// fork: the handshake's deadline covers VLESS Encryption's handshake (FORK.md, 5).
+// fork: the handshake's deadline covers VLESS Encryption's handshake (FORK.md, 5), on a stream of XHTTP too (8).
 
 import (
 	gonet "net"
@@ -24,10 +24,10 @@ func (m shortHandshake) ForLevel(level uint32) policy.Session {
 
 // TestEncryptionHandshakeDeadline: a client that gets through the transport's
 // security and then sends nothing, not even VLESS Encryption's handshake, is
-// dropped at the handshake's deadline.
+// dropped at the handshake's deadline: over XHTTP, its stream.
 func TestEncryptionHandshakeDeadline(t *testing.T) {
 	const timeout = 300 * time.Millisecond
-	for _, tr := range testTransports(t) {
+	for _, tr := range append(testTransports(t), xhttpTransport(t)) {
 		t.Run(tr.name, func(t *testing.T) {
 			h := newHandler(newValidator(t, newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")))
 			h.policyManager = shortHandshake{timeout: timeout}
@@ -53,6 +53,7 @@ func TestEncryptionHandshakeDeadline(t *testing.T) {
 				t.Fatal("Process returned no error")
 			}
 			t.Log("dropped after ", time.Since(start), ": ", errs[0])
+			waitClosed(t, conn, time.Second)
 		})
 	}
 }

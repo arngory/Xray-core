@@ -398,6 +398,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		}
 		if sessionId != "" { // if not stream-one
 			conn.reader = currentSession.uploadQueue
+		} else { // fork: the stream's deadlines, the handshake's among them (FORK.md, 8)
+			conn.deadlines = newStreamDeadlines(writer)
+			defer conn.deadlines.end()
 		}
 
 		h.ln.addConn(stat.Connection(&conn))
