@@ -1,6 +1,6 @@
 # What this fork carries
 
-The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the seven changes
+The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the eight changes
 below (branch `raycontrol/v26.11.9`; the first three were written on v26.10.31, branch `raycontrol/v26.10.31`, and
 moved onto v26.11.9 without a conflict), for the exits of raycontrol (`inner` and REALITY). Each is written to be
 rebased: new files where it could be, and in upstream's files only the narrow hooks listed here. A hook is marked
@@ -241,6 +241,30 @@ ML-DSA-65 signature with `mldsa65Seed`).
   edge of the window are accepted once; of sixteen copies at once, one. And the cache on a clock of the test's: the
   clock 100 s fast, the window's edges to the nanosecond, expiry and the memory it frees, overflow and its log line,
   concurrent calls, no cache without `maxTimeDiff`, a clone's shared.
+
+## 8. XHTTP: what a client past REALITY holds before its UUID
+
+Why: raycontrol's form A is XHTTP in `stream-one` over REALITY (raycontrol `docs/spec/xhttp-a-v1.md`). Every user of
+the service has REALITY's keys, so what a client past REALITY can hold before VLESS reads its UUID must be bounded as
+it is over RAW (§5): each stream of XHTTP is a VLESS connection of its own, and the streams of one connection cost
+the client no handshake.
+
+- **`stream-one` takes no request of another mode.** Upstream's server made a session for any request with a session
+  id before it refused the request of the wrong mode: the session lived 30 s after the `400` (a map entry, its upload
+  queue, two goroutines), and a GET with a session id was taken as the session's download, held until the client
+  closed it, since nothing wakes a read from the session's queue. Hook in `transport/internet/splithttp/hub.go`,
+  `ServeHTTP`: with `mode: "stream-one"`, a request with a session id or a seq is answered `400` before
+  `upsertSession`. Other modes, `auto` among them, are as upstream has them.
+
+### Tests
+
+`go test -race ./transport/internet/splithttp/ -run StreamOne`
+
+- `streamone_test.go`: POST and GET with a session id, with a seq and without: `400`, no session, no goroutine, nothing
+  given to the inbound; a request of `stream-one` is taken. It fails without the hook.
+
+Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
+TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this section's changes.
 
 ## Who pins it
 

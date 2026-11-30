@@ -160,6 +160,15 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		return
 	}
 
+	// fork: a server in stream-one takes a request of no other mode, and refuses it before a session is made
+	// for it: the session lived 30 s after the refusal, and a GET with its id was taken as its download, which
+	// nothing would ever fill (FORK.md, 8).
+	if h.config.Mode == "stream-one" && (sessionId != "" || seqStr != "") {
+		errors.LogInfo(context.Background(), "only stream-one mode is allowed")
+		writer.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
 	var remoteAddr net.Addr
 	var err error
 	remoteAddr, err = net.ResolveTCPAddr("tcp", request.RemoteAddr)
