@@ -162,9 +162,19 @@ conntrack entries no limit counts, since conn-limit counts a connection only onc
   after; it then covers both handshakes, and is cleared as before once the request header is read. The window now
   holds the server's padding waits of VLESS Encryption too: that matters only with a handshake timeout of a few
   seconds or less, not with the default.
+- The deadline is the read's and the write's (`SetDeadline`), and both are cleared where upstream cleared the read's:
+  once the request header is read, and before a fallback. With the read's alone, a client that does not read held
+  the server's write of VLESS Encryption's hello (1-RTT) or of its noise (a 0-RTT ticket it does not know): over
+  XHTTP, by never opening the window of h2 (`SETTINGS_INITIAL_WINDOW_SIZE` 0), each stream for as long as the client
+  answered PINGs, and its place among those waiting for a UUID (§8) with it. Over RAW a socket's buffer takes those
+  writes, so nothing changes there in practice. A write that times out over TLS or REALITY leaves their connection
+  unusable, as it is about to be closed anyway.
 - Tests: `proxy/vless/inbound/deadline_test.go` (`go test ./proxy/vless/inbound/ -run
-  TestEncryptionHandshakeDeadline`): over raw TCP, unix, TLS and REALITY (and XHTTP, §8), a client that sends nothing is dropped at
-  the deadline; it hangs without the change. `transport/internet/reality/target_test.go`, `TestServerNameNotListed`:
+  TestEncryptionHandshakeDeadline`): over raw TCP, unix, TLS and REALITY (and XHTTP, §8), a client that sends nothing
+  is dropped at the deadline; it hangs without the change. `TestEncryptionHandshakeDeadlineWindow0`: over XHTTP, with
+  h2 spoken by hand, a client that gives the server no window and sends a 1-RTT hello, or a 0-RTT one with a ticket
+  the server never gave, has its stream reset at the deadline; it hangs with the read's deadline alone, and with the
+  write deadline of `splitConn` (§8) left out. `transport/internet/reality/target_test.go`, `TestServerNameNotListed`:
   the right keys with an SNI not in `serverNames` go to the target: §4 leaves that check as it was.
 - Upstream: the same change fits upstream as it is; until it takes it, keep the hook.
 
@@ -263,7 +273,8 @@ no handshake.
   `ServeHTTP` returns (a `ResponseWriter` is not to be used after; h2's would panic), and fail after. Hooks: in
   `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP` sets the field
   for a request without a session. A stream of another mode reads its session's queue, which no deadline wakes: its
-  deadlines do nothing, as before.
+  deadlines do nothing, as before. §5's deadline is the write's too: a stream whose client never opens h2's window
+  is reset when it passes.
 - **`serverIdleTimeout`: a connection without streams is closed.** The server's `http.Server` had no `IdleTimeout` and
   `HTTP2Config` (`h2Params`) has none, so a connection of h2 that had no stream stayed open until the client closed it.
   New setting `serverIdleTimeout` of `xhttpSettings` (seconds; `0`, the default, for none, as upstream; negative

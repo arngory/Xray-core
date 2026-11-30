@@ -286,10 +286,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	iConn := stat.TryUnwrapStatsConn(connection)
 
 	// fork: the handshake's deadline from the start, VLESS Encryption's handshake included: with it set after,
-	// a client past REALITY or TLS that sent nothing more held the connection for good (FORK.md, 5).
+	// a client past REALITY or TLS that sent nothing more held the connection for good. For writes too: one that
+	// does not read (over XHTTP, an h2 window it never opens) held the server's hello, or its noise, for good
+	// (FORK.md, 5).
 	sessionPolicy := h.policyManager.ForLevel(0)
-	if err := connection.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
-		return errors.New("unable to set read deadline").Base(err)
+	if err := connection.SetDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+		return errors.New("unable to set deadline").Base(err)
 	}
 
 	if h.decryption != nil {
@@ -328,8 +330,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	if err != nil {
 		if isfb {
-			if err := connection.SetReadDeadline(time.Time{}); err != nil {
-				errors.LogWarningInner(ctx, err, "unable to set back read deadline")
+			if err := connection.SetDeadline(time.Time{}); err != nil { // fork: both (FORK.md, 5)
+				errors.LogWarningInner(ctx, err, "unable to set back deadline")
 			}
 			errors.LogInfoInner(ctx, err, "fallback starts")
 
@@ -540,8 +542,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return err
 	}
 
-	if err := connection.SetReadDeadline(time.Time{}); err != nil {
-		errors.LogWarningInner(ctx, err, "unable to set back read deadline")
+	if err := connection.SetDeadline(time.Time{}); err != nil { // fork: both (FORK.md, 5)
+		errors.LogWarningInner(ctx, err, "unable to set back deadline")
 	}
 	errors.LogInfo(ctx, "received request for ", request.Destination())
 
