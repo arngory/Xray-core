@@ -447,9 +447,17 @@ func Chargeable(err error) bool {
 
 // Final reports whether a dial's error is not worth another dial: the
 // destination refused (ECONNREFUSED), or the node itself did (ENETUNREACH,
-// EPERM: no route, or the conntrack guard).
+// EPERM: no route, or the conntrack guard). The dials of a name may go on
+// to its other family (Unreachable).
 func Final(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EPERM)
+}
+
+// Unreachable reports whether a dial's error says the node has no way to
+// the address (ENETUNREACH, EHOSTUNREACH): a name's addresses of the other
+// family may still be reached.
+func Unreachable(err error) bool {
+	return errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
 }
 
 // IsEPERM reports whether the kernel refused to send a packet (EPERM: the

@@ -2,6 +2,8 @@ package freedom
 
 import (
 	"context"
+	goerrors "errors"
+	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/common/connlimit"
@@ -30,6 +32,14 @@ type limitLease struct {
 	// worth another dial, or there was no token for it.
 	dials int
 	final bool
+	// pick is the dialer's pick of a name's address, and the family the
+	// next dials pass over; noRoute, by net.AddressFamily (IPv4, IPv6), the
+	// families a dial found unreachable as a network (ENETUNREACH);
+	// unpaid, the next dial is the one to the other family after an
+	// ENETUNREACH of the node's own, which sent no SYN (steer).
+	pick    internet.FamilyPick
+	noRoute [2]bool
+	unpaid  bool
 }
 
 // limit takes the connection's place among its user's TCP connections or
@@ -94,8 +104,8 @@ func (l *limitLease) retry(upstream retry.Strategy) retry.Strategy {
 // On implements retry.Strategy as upstream's ExponentialBackoff(5, 100)
 // does, five attempts with no pause before the second and 100 ms more
 // before each next one, but: no attempt follows an error that is final
-// (connlimit.Final) or a refused token, and the pause ends with the
-// context.
+// (connlimit.Final; not when the dials of a name go on to its other
+// family: steer) or a refused token, and the pause ends with the context.
 func (l *limitLease) On(method func() error) error {
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
@@ -128,18 +138,22 @@ type limitDialer struct {
 func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	l := d.l
 	if l.tcp != nil {
-		if l.dials > 0 && !l.tcp.Retry() {
+		if l.dials > 0 && !l.unpaid && !l.tcp.Retry() {
 			l.final = true
 			return nil, connlimit.ErrLimit
 		}
+		l.unpaid = false
 		l.dials++
+		l.pick.Picked = nil
+		ctx = internet.ContextWithFamilyPick(ctx, &l.pick)
 	}
 	conn, err := d.Dialer.Dial(ctx, dest)
 	if err != nil {
 		if l.tcp != nil {
 			l.tcp.Failed(err)
 		}
-		l.final = connlimit.Final(err)
+		steered := l.steer(err, dest.Port)
+		l.final = connlimit.Final(err) && !steered
 		return conn, err
 	}
 	if l.udp != nil {
@@ -157,6 +171,47 @@ func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conn
 	}
 	return conn, nil
 }
+
+// steer takes the error of a TCP dial of a name with addresses of both
+// families (DialSystem picks one at random): when the node could not reach
+// the one picked (ENETUNREACH, EHOSTUNREACH), the next dials go to the
+// other family, unless a dial found that one unreachable as a network too;
+// true when they do. The dial to the other family is the next attempt, to
+// one address, and takes its token, but in one case: the ENETUNREACH was
+// the node's own, it has no route to the address (noRouteTo, with the
+// dial's source, mark and interface; any doubt pays), and no SYN went.
+// ENETUNREACH with a route is a router's ICMP net unreachable (ICMPv6 no
+// route) answering a SYN that went, or a local reject, as the node's
+// conntrack guard's (reject with icmpx no-route, conn-limit-v1 §6.3):
+// those pay, so a dial never sends more than one SYN a token. Under the
+// guard a connection to such a name takes two tokens, one to an IP one. A
+// connection has one unpaid dial at most, as a family once found
+// unreachable is not steered to again. happyEyeballs, which races all of a
+// name's addresses under one token, is not used (conn-limit-v1 §10.2 item
+// 9).
+func (l *limitLease) steer(err error, port net.Port) bool {
+	p := &l.pick
+	if p.Picked == nil || !p.Both || !connlimit.Unreachable(err) {
+		return false
+	}
+	family := p.Picked.Family()
+	noRoute := goerrors.Is(err, syscall.ENETUNREACH)
+	if noRoute {
+		l.noRoute[family] = true
+	}
+	if l.noRoute[1-family] {
+		return false
+	}
+	p.Dead = p.Picked
+	l.unpaid = noRoute && noRouteTo(p, port)
+	return true
+}
+
+// noRouteTo reports whether the kernel has no route to the address picked,
+// as the dial's socket looked it up (FamilyPick.NoRoute: a UDP socket's
+// connect, which sends nothing). Only after a dial's ENETUNREACH, a rare
+// error; a variable for the tests.
+var noRouteTo = (*internet.FamilyPick).NoRoute
 
 // limitPacketConn is a UDP session's socket: PacketWriter and PacketReader
 // send and receive through it.

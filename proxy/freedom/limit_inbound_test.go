@@ -97,6 +97,8 @@ type nodeConfig struct {
 	// reality: the inbound is raycontrol's REALITY one, with the flow
 	// xtls-rprx-vision; the test reaches it through an Xray client.
 	reality bool
+	// hosts are names the node's DNS answers with these addresses.
+	hosts map[string][]net.IP
 }
 
 func startNode(t *testing.T, c nodeConfig) *node {
@@ -159,13 +161,26 @@ func startNode(t *testing.T, c nodeConfig) *node {
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
 		},
 	}
+	dnsConfig := &appdns.Config{}
+	for name, ips := range c.hosts {
+		host := &appdns.Config_HostMapping{Domain: &geodata.DomainRule{Value: &geodata.DomainRule_Custom{
+			Custom: &geodata.Domain{Type: geodata.Domain_Full, Value: name},
+		}}}
+		for _, ip := range ips {
+			host.Ip = append(host.Ip, ip)
+		}
+		dnsConfig.StaticHosts = append(dnsConfig.StaticHosts, host)
+	}
 	if c.names {
 		n.names = startNameServer(t)
-		config.App = append(config.App, serial.ToTypedMessage(&appdns.Config{
-			NameServer: []*appdns.NameServer{{Address: &net.Endpoint{
-				Network: net.Network_UDP, Address: net.NewIPOrDomain(net.LocalHostIP), Port: uint32(n.names.port),
-			}}},
-		}))
+		dnsConfig.NameServer = []*appdns.NameServer{{Address: &net.Endpoint{
+			Network: net.Network_UDP, Address: net.NewIPOrDomain(net.LocalHostIP), Port: uint32(n.names.port),
+		}}}
+	}
+	if c.names || c.hosts != nil {
+		config.App = append(config.App, serial.ToTypedMessage(dnsConfig))
+	}
+	if c.names {
 		routing.DomainStrategy = router.Config_IpOnDemand
 		routing.Rule = append(routing.Rule, &router.RoutingRule{
 			Ip: []*geodata.IPRule{{Value: &geodata.IPRule_Custom{Custom: &geodata.CIDRRule{
@@ -796,19 +811,20 @@ func TestInboundNoLimits(t *testing.T) {
 }
 
 // refusingDialer is the system dialer with a kernel that refuses: TCP
-// dials to refuseTCP fail with the errno, and the first packets of every
-// UDP socket fail with EPERM.
+// dials to refuseTCP, or to any IPv6 address with refuseIPv6, fail with
+// the errno, and the first packets of every UDP socket fail with EPERM.
 type refusingDialer struct {
 	internet.SystemDialer
-	refuseTCP net.Port
-	errno     syscall.Errno
-	mu        sync.Mutex
-	dials     int // of refuseTCP
-	refuseUDP int // packets of each socket
+	refuseTCP  net.Port
+	refuseIPv6 bool
+	errno      syscall.Errno
+	mu         sync.Mutex
+	dials      int // of refuseTCP, or IPv6
+	refuseUDP  int // packets of each socket
 }
 
 func (d *refusingDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *internet.SocketConfig) (gonet.Conn, error) {
-	if dest.Network == net.Network_TCP && dest.Port == d.refuseTCP {
+	if dest.Network == net.Network_TCP && (dest.Port == d.refuseTCP || d.refuseIPv6 && dest.Address.Family().IsIPv6()) {
 		d.mu.Lock()
 		d.dials++
 		d.mu.Unlock()
@@ -899,6 +915,37 @@ func TestInboundKernelRefusals(t *testing.T) {
 			n.wantRefused(map[string]int64{})
 		}
 	}
+}
+
+// On a node with IPv6 on and no route for it, a name with addresses of
+// both families: the dial that picked IPv6 fails at once (ENETUNREACH),
+// and the next, for no token more, reaches IPv4. Every connection
+// does, through the outbound's dialer and DialSystem as the node has them
+// (sockopt.domainStrategy UseIP). Up to the fork's steer one in two failed.
+func TestInboundDeadFamily(t *testing.T) {
+	refusing := &refusingDialer{SystemDialer: &internet.DefaultSystemDialer{}, refuseIPv6: true, errno: syscall.ENETUNREACH}
+	internet.UseAlternativeSystemDialer(refusing)
+	defer internet.UseAlternativeSystemDialer(nil)
+	// The node's kernel has no route for IPv6: its ENETUNREACH sent nothing.
+	defer freedom.UseNoRouteTo(func(p *internet.FamilyPick, _ net.Port) bool { return p.Picked.Family().IsIPv6() })()
+
+	n := startNode(t, nodeConfig{
+		// A token for each connection: the dial after ENETUNREACH, which
+		// sent nothing, takes none, nor is it charged to the failed dials.
+		limits: &policy.Policy_Limits{Connections: 64, Rate: 1, Burst: 40, FailedRate: 1, FailedBurst: 1},
+		hosts:  map[string][]net.IP{"dual.example": {net.ParseAddress("2001:db8::1").IP(), net.LocalHostIP.IP()}},
+	})
+	dest := echoTCP(t)
+	dest.Address = net.DomainAddress("dual.example")
+	for range 40 {
+		n.mustTCP(u5a, dest)
+	}
+	refusing.mu.Lock()
+	defer refusing.mu.Unlock()
+	if refusing.dials == 0 {
+		t.Fatal("40 connections picked no IPv6 address")
+	}
+	n.wantRefused(map[string]int64{})
 }
 
 // realityStreams are the stream settings of a REALITY inbound and of its

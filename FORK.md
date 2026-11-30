@@ -69,6 +69,8 @@ New:
 - `infra/conf/policy_limits.go` — the JSON.
 - `app/dispatcher/connlimit.go` — `admit`: the token before routing.
 - `proxy/freedom/limit.go` — the place, the dial loop, the UDP socket's accounting.
+- `transport/internet/family.go` — `FamilyPick`: what `DialSystem` picked of a name's addresses, the family the next
+  pick passes over, and the route lookup of the address picked (below).
 
 Hooks in upstream's files:
 
@@ -81,7 +83,28 @@ Hooks in upstream's files:
 - `proxy/freedom/freedom.go`:
   - `Process`: `h.limit` takes the place before the dial loop, `defer lease.done()`;
   - the dial loop runs on `lease.retry(retry.ExponentialBackoff(5, 100))`: with limits, each dial after the first
-    takes a token, ECONNREFUSED, ENETUNREACH and EPERM are not dialed again, and the pause ends with the context;
+    takes a token, ECONNREFUSED, ENETUNREACH and EPERM are not dialed again, and the pause ends with the context.
+    But a name with addresses of both families (`sockopt.domainStrategy` `UseIP`, `DialSystem` picks one at random):
+    when the node could not reach the one picked (ENETUNREACH, EHOSTUNREACH), the next dials go to the other family and
+    ENETUNREACH is not final, unless a dial found the other family unreachable as a network too. Without it, on a node
+    with IPv6 on and no route for it, a connection to such a name failed whenever the pick was IPv6 (24 of 50 on a
+    bench; 3 of 100 without limits, where upstream's loop dials five times whatever the error). The dial to the other
+    family is the next attempt, to one address, and takes its token, but in one case: the ENETUNREACH was the node's own
+    and sent no SYN, that is, a route lookup finds no route to the address picked (`FamilyPick.NoRoute`: the connect of
+    a UDP socket, which sends nothing, with the dial's source address, `sockopt.mark` and `sockopt.interface` and the
+    dialer controllers; only after ENETUNREACH). Any doubt pays: a route, the lookup failing otherwise, a system dialer
+    not the default one. A socket option the lookup cannot apply (`sockopt.mark` without CAP_NET_ADMIN, say) fails every
+    lookup: safe, but on such a node the switch is never free. The lookup is UDP's and the dial TCP's: policy rules on
+    `ipproto` or `dport` may route them differently, and the lookup then speaks of another route; raycontrol has none.
+    ENETUNREACH with a route is a router's ICMP net unreachable (ICMPv6 no route) answering a SYN that went
+    (`tcp_v4_err`, `tcp_v6_err` in SYN_SENT), or a local `reject`: so a dial never sends more than one SYN a token. One
+    such reject is the conntrack guard (raycontrol `docs/spec/conn-limit-v1.md` §6.3), which refuses with `reject with
+    icmpx no-route`, an ENETUNREACH: under it a connection to a name of both families takes two tokens, one to an IP
+    one. That is accepted: the guard is for an outage, and one SYN a token matters more. A connection has one unpaid
+    dial at most, as a family once found unreachable is not steered to again. A failure is charged as any. The name is
+    looked up again for each dial; if the records change between lookups to only the dead family, the next error sees
+    one family and ends the dials as for such a name. `happyEyeballs` would race all of a name's addresses under one
+    token (conn-limit-v1 §10.2 item 9). An IP, and a name of one family, stay as they were;
   - `lease.done()` before each of the two `h.blackhole` calls: a blackholed connection holds no place for its 30 to
     90 s;
   - `lease.evictable(timer)` after the idle timer is made;
@@ -93,6 +116,12 @@ Hooks in upstream's files:
 
   The UDP pairs need no hook: `limit.go` puts its own `net.PacketConn` inside the `PacketConnWrapper` the dialer
   returns, and `PacketWriter` and `PacketReader` send and receive through it.
+- `transport/internet/dialer.go`, `DialSystem`: it takes the `FamilyPick` of the dial's context first thing
+  (`limit.go` puts one there for a TCP dial with limits), so that no other `DialSystem` under the same context sees it:
+  a `dialerProxy`'s outbound, dispatched in a goroutine of its own by `redirect`, or a lookup of ECH's over DoH would
+  otherwise steer its own name by it and write it while `limit.go` reads it. A name's addresses go through the pick
+  before one is picked, and the pick, its source address and socket options are kept in it (not through a `dialerProxy`,
+  whose errors are not the node's).
 
 Not limited, or not exactly: an outbound other than freedom takes the token in the dispatcher but holds no place; a
 dial that races several addresses (`happyEyeballs`) pays one token; a freedom reached through another outbound's
@@ -101,11 +130,15 @@ holds its place but its pairs are not seen (it never gives way either). raycontr
 
 ### Tests
 
-`go test -race ./common/connlimit/ ./app/policy/ ./app/dispatcher/ ./infra/conf/ ./proxy/freedom/`
+`go test -race ./common/connlimit/ ./app/policy/ ./app/dispatcher/ ./infra/conf/ ./proxy/freedom/ ./transport/internet/`
 
 - `common/connlimit`: every limit on a fake clock.
 - `app/policy`, `infra/conf`, `app/dispatcher`: the limiter of a level and its counters, the JSON, `admit`.
-- `proxy/freedom/limit_test.go`, `eperm_test.go`: `Process` with a dialer and a clock of the test's.
+- `proxy/freedom/limit_test.go`, `eperm_test.go`: `Process` with a dialer and a clock of the test's; for a name's
+  families, `DialSystem` itself over a resolver, a kernel and routes of the test's.
+- `transport/internet/family_test.go`: the pick is the first `DialSystem`'s alone; the route lookup. Where there is no
+  route to `2001:db8::1` the lookup finds none, and a socket option that fails to apply counts as a route; on a host
+  with a route that part runs again under `unshare -rn` (loopback up, with `ip`), and is skipped where that cannot run.
 - `proxy/freedom/limit_inbound_test.go`: a whole Xray in the test's process, a VLESS inbound to freedom, the client
   spoken by the test (VLESS, mux, XUDP) or, once, an Xray client over REALITY and Vision: what a client sees at each
   limit, the counters through `StatsService`, the log, and that nothing changes without `limits`. One test waits the
