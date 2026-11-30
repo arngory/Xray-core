@@ -198,10 +198,11 @@ type Config struct {
 	ServerPreAuthStreams int32 `protobuf:"varint,32,opt,name=serverPreAuthStreams,proto3" json:"serverPreAuthStreams,omitempty"`
 	ServerPreAuthRate    int32 `protobuf:"varint,33,opt,name=serverPreAuthRate,proto3" json:"serverPreAuthRate,omitempty"`
 	ServerPreAuthBurst   int32 `protobuf:"varint,34,opt,name=serverPreAuthBurst,proto3" json:"serverPreAuthBurst,omitempty"`
-	// fork: sources in these prefixes (CIDR) have no bucket: relays, whose clients all have the relay's address
-	// (FORK.md, 8).
+	// fork: sources in these prefixes (CIDR) have a bucket of their own numbers: relays, whose clients all have the
+	// relay's address (FORK.md, 8).
 	ServerPreAuthExempt []string `protobuf:"bytes,35,rep,name=serverPreAuthExempt,proto3" json:"serverPreAuthExempt,omitempty"`
-	// fork: the bucket of a source in serverPreAuthExempt; 0 for the default, negative for none (FORK.md, 8).
+	// fork: the bucket of a source in serverPreAuthExempt; 0 for the default, ten times the others' (off with
+	// theirs), negative for none (FORK.md, 8).
 	ServerPreAuthExemptRate  int32 `protobuf:"varint,36,opt,name=serverPreAuthExemptRate,proto3" json:"serverPreAuthExemptRate,omitempty"`
 	ServerPreAuthExemptBurst int32 `protobuf:"varint,37,opt,name=serverPreAuthExemptBurst,proto3" json:"serverPreAuthExemptBurst,omitempty"`
 	unknownFields            protoimpl.UnknownFields

@@ -8,6 +8,7 @@ package splithttp
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,10 +24,9 @@ const (
 	// preAuthRate tokens a second, preAuthBurst at most.
 	preAuthRate  = 50
 	preAuthBurst = 1000
-	// preAuthExemptRate and preAuthExemptBurst are the bucket of a source in serverPreAuthExempt (a relay, whose
-	// clients all have its address): ten times the others'.
-	preAuthExemptRate  = 500
-	preAuthExemptBurst = 10000
+	// preAuthExemptFactor times the others' rate and burst are the bucket of a source in serverPreAuthExempt (a
+	// relay, whose clients all have its address), unless set apart.
+	preAuthExemptFactor = 10
 	// preAuthSources is how many sources a generation of the buckets holds; a generation turns once it is full or
 	// a generation old, and the one before it is forgotten. A generation is a minute, or the time an empty bucket
 	// takes to fill if longer: a bucket that old is full again, so forgetting it changes nothing.
@@ -57,12 +57,18 @@ func (c *Config) GetNormalizedServerPreAuthBurst() int32 {
 	return normalizedPreAuth(c.ServerPreAuthBurst, preAuthBurst)
 }
 
+// exemptDefault is preAuthExemptFactor times the others' number v, which follows them: their bucket off, the
+// exempt one is off too.
+func exemptDefault(v int32) int32 {
+	return int32(min(int64(v)*preAuthExemptFactor, math.MaxInt32))
+}
+
 func (c *Config) GetNormalizedServerPreAuthExemptRate() int32 {
-	return normalizedPreAuth(c.ServerPreAuthExemptRate, preAuthExemptRate)
+	return normalizedPreAuth(c.ServerPreAuthExemptRate, exemptDefault(c.GetNormalizedServerPreAuthRate()))
 }
 
 func (c *Config) GetNormalizedServerPreAuthExemptBurst() int32 {
-	return normalizedPreAuth(c.ServerPreAuthExemptBurst, preAuthExemptBurst)
+	return normalizedPreAuth(c.ServerPreAuthExemptBurst, exemptDefault(c.GetNormalizedServerPreAuthBurst()))
 }
 
 type preAuthConnKey struct{}
@@ -247,7 +253,7 @@ func (h *requestHandler) admitPreAuth(request *http.Request) (release func(), ok
 		c.n.Add(-1)
 		return nil, false
 	}
-	if h.buckets != nil && !h.buckets.take(request.RemoteAddr) {
+	if !h.buckets.take(request.RemoteAddr) {
 		if c != nil {
 			c.n.Add(-1)
 		}

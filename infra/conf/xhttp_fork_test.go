@@ -108,6 +108,8 @@ func TestXHTTPServerPreAuthExempt(t *testing.T) {
 		{`{"serverPreAuthExemptRate": 100, "serverPreAuthExemptBurst": 3000}`, 100, 3000, 100, 3000},
 		{`{"serverPreAuthExemptRate": 0}`, -1, 0, 0, 10000},
 		{`{"extra": {"serverPreAuthExemptBurst": 0}}`, 0, -1, 500, 0},
+		{`{"serverPreAuthRate": 0, "serverPreAuthBurst": 300}`, 0, 0, 0, 3000}, // ten times the others'
+		{`{"serverPreAuthRate": 0, "serverPreAuthExemptRate": 7}`, 7, 0, 7, 10000},
 	} {
 		x, err := buildXHTTP(t, c.json)
 		if err != nil {

@@ -483,11 +483,12 @@ func TestPreAuthExempt(t *testing.T) {
 		return k
 	}
 	exempt := []string{"192.0.2.0/24", "2001:db8::/32", "::ffff:203.0.113.0/120"}
+	const exemptBurst = preAuthExemptFactor * preAuthBurst
 
 	// The defaults: an exempt source passes more than the others' 1000, up to its own 10,000.
 	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt}
 	stream, _ := newHandler(config)
-	if got := taken(stream, "192.0.2.1:1000", preAuthExemptBurst+10); got != preAuthExemptBurst {
+	if got := taken(stream, "192.0.2.1:1000", exemptBurst+10); got != exemptBurst {
 		t.Fatal("an exempt source: ", got, " taken")
 	}
 	if got := taken(stream, "198.51.100.1:1000", preAuthBurst+10); got != preAuthBurst {
@@ -523,11 +524,30 @@ func TestPreAuthExempt(t *testing.T) {
 	// Its bucket off (0 in JSON, negative here), an exempt source has none.
 	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt, ServerPreAuthExemptBurst: -1}
 	stream, _ = newHandler(config)
-	if got := taken(stream, "192.0.2.1:1000", preAuthExemptBurst+10); got != preAuthExemptBurst+10 {
+	if got := taken(stream, "192.0.2.1:1000", exemptBurst+10); got != exemptBurst+10 {
 		t.Fatal("no exempt bucket: ", got, " taken")
 	}
 	if got := taken(stream, "198.51.100.1:1000", preAuthBurst+10); got != preAuthBurst {
 		t.Fatal("no exempt bucket, another source: ", got, " taken")
+	}
+
+	// Left out, the exempt numbers follow the others': their bucket off, the
+	// relays' is off too. Set, they hold whatever the others'.
+	for _, c := range []struct {
+		config *Config
+		want   int
+	}{
+		{&Config{ServerPreAuthRate: -1}, exemptBurst + 10},
+		{&Config{ServerPreAuthBurst: -1}, exemptBurst + 10},
+		{&Config{ServerPreAuthRate: -1, ServerPreAuthExemptRate: 1, ServerPreAuthExemptBurst: 5}, 5},
+		{&Config{ServerPreAuthRate: 1, ServerPreAuthBurst: 2}, 20},
+	} {
+		c.config.Path, c.config.Mode, c.config.ServerPreAuthExempt = "/sh", "stream-one", exempt
+		stream, _ := newHandler(c.config)
+		if got := taken(stream, "192.0.2.1:1000", exemptBurst+10); got != c.want {
+			t.Fatal("exempt, with the others' rate ", c.config.ServerPreAuthRate, " and burst ", c.config.ServerPreAuthBurst,
+				": ", got, " taken, want ", c.want)
+		}
 	}
 
 	// The limit of a connection still holds for an exempt source.
