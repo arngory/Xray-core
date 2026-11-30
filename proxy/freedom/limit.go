@@ -34,9 +34,11 @@ type limitLease struct {
 	final bool
 	// pick is the dialer's pick of a name's address, and the family the
 	// next dials pass over; noRoute, by net.AddressFamily (IPv4, IPv6), the
-	// families a dial found with no route (ENETUNREACH).
+	// families a dial found with no route (ENETUNREACH); unpaid, the next
+	// dial is one to the other family after ENETUNREACH, which sent no SYN.
 	pick    internet.FamilyPick
 	noRoute [2]bool
+	unpaid  bool
 }
 
 // limit takes the connection's place among its user's TCP connections or
@@ -135,10 +137,11 @@ type limitDialer struct {
 func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	l := d.l
 	if l.tcp != nil {
-		if l.dials > 0 && !l.tcp.Retry() {
+		if l.dials > 0 && !l.unpaid && !l.tcp.Retry() {
 			l.final = true
 			return nil, connlimit.ErrLimit
 		}
+		l.unpaid = false
 		l.dials++
 		l.pick.Picked = nil
 		ctx = internet.ContextWithFamilyPick(ctx, &l.pick)
@@ -172,22 +175,29 @@ func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conn
 // families (DialSystem picks one at random): when the node could not reach
 // the one picked (ENETUNREACH, EHOSTUNREACH), the next dials go to the
 // other family, unless that one has no route; true when they do. The dial
-// to the other family is the next attempt's, for a token of its own, to one
-// address: a dead family costs a dial more, and never more SYNs a token
-// (which is why happyEyeballs, conn-limit-v1 §10.2 item 9, is not used).
+// to the other family is the next attempt, to one address. After
+// ENETUNREACH (no route, or the node's conntrack guard: reject with icmpx
+// no-route) no SYN went, and that one dial takes no token: the guard costs
+// a connection one token, as for an IP. After EHOSTUNREACH a SYN may have
+// gone, and it takes its token as any dial again. Never more SYNs a token
+// (which is why happyEyeballs, conn-limit-v1 §10.2 item 9, is not used); a
+// connection has one unpaid dial at most, as a family once found with no
+// route is not steered to again.
 func (l *limitLease) steer(err error) bool {
 	p := &l.pick
 	if p.Picked == nil || !p.Both || !connlimit.Unreachable(err) {
 		return false
 	}
 	family := p.Picked.Family()
-	if goerrors.Is(err, syscall.ENETUNREACH) {
+	noRoute := goerrors.Is(err, syscall.ENETUNREACH)
+	if noRoute {
 		l.noRoute[family] = true
 	}
 	if l.noRoute[1-family] {
 		return false
 	}
 	p.Dead = p.Picked
+	l.unpaid = noRoute
 	return true
 }
 

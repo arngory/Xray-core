@@ -89,9 +89,12 @@ Hooks in upstream's files:
     ENETUNREACH is not final, unless a dial found the other family with no route too. Without it, on a node with IPv6 on
     and no route for it, a connection to such a name failed whenever the pick was IPv6 (24 of 50 on a bench; 3 of 100
     without limits, where upstream's loop dials five times whatever the error). The dial to the other family is the next
-    attempt, for a token of its own, to one address, and its failure is charged as any: a dead family costs one dial
-    more, never more SYNs a token (`happyEyeballs` would race all of a name's addresses under one token: raycontrol
-    `docs/spec/conn-limit-v1.md` §10.2 item 9). An IP, and a name of one family, stay as they were;
+    attempt, to one address. After ENETUNREACH it takes no token: no SYN went, and raycontrol's conntrack guard refuses
+    with the same ENETUNREACH (`reject with icmpx no-route`, conn-limit-v1 §6.3), so under the guard a connection to
+    such a name costs one token, as one to an IP does; a connection has one such dial at most. After EHOSTUNREACH a SYN
+    may have gone, and it takes its token. A failure is charged as any. Never more SYNs than tokens (`happyEyeballs`
+    would race all of a name's addresses under one token: raycontrol `docs/spec/conn-limit-v1.md` §10.2 item 9). An IP,
+    and a name of one family, stay as they were;
   - `lease.done()` before each of the two `h.blackhole` calls: a blackholed connection holds no place for its 30 to
     90 s;
   - `lease.evictable(timer)` after the idle timer is made;

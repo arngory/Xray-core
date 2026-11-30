@@ -919,7 +919,7 @@ func TestInboundKernelRefusals(t *testing.T) {
 
 // On a node with IPv6 on and no route for it, a name with addresses of
 // both families: the dial that picked IPv6 fails at once (ENETUNREACH),
-// and the next, for a token of its own, reaches IPv4. Every connection
+// and the next, for no token more, reaches IPv4. Every connection
 // does, through the outbound's dialer and DialSystem as the node has them
 // (sockopt.domainStrategy UseIP). Up to the fork's steer one in two failed.
 func TestInboundDeadFamily(t *testing.T) {
@@ -928,9 +928,9 @@ func TestInboundDeadFamily(t *testing.T) {
 	defer internet.UseAlternativeSystemDialer(nil)
 
 	n := startNode(t, nodeConfig{
-		// Tokens for two dials of each; ENETUNREACH sent nothing, and
-		// is not charged to the failed dials.
-		limits: &policy.Policy_Limits{Connections: 64, Rate: 1, Burst: 80, FailedRate: 1, FailedBurst: 1},
+		// A token for each connection: the dial after ENETUNREACH, which
+		// sent nothing, takes none, nor is it charged to the failed dials.
+		limits: &policy.Policy_Limits{Connections: 64, Rate: 1, Burst: 40, FailedRate: 1, FailedBurst: 1},
 		hosts:  map[string][]net.IP{"dual.example": {net.ParseAddress("2001:db8::1").IP(), net.LocalHostIP.IP()}},
 	})
 	dest := echoTCP(t)

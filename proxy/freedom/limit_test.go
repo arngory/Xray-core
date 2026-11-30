@@ -241,39 +241,65 @@ var (
 
 // A name with addresses of both families, on a node without a route for
 // IPv6: DialSystem picks one at random, and when it is IPv6, the next dial
-// goes to IPv4 and connects, for a token of its own. Up to the fork's
-// steer, ENETUNREACH ended the dials and one connection in two failed.
+// goes to IPv4 and connects. ENETUNREACH sent no SYN: the dial after it
+// takes no token, and the connection costs one either way. Up to the
+// fork's steer, ENETUNREACH ended the dials and one connection in two
+// failed.
 func TestDeadFamilyOfAName(t *testing.T) {
 	k := &testKernel{fail: noIPv6Route}
 	useKernel(t, []net.IP{v6Addr, v4Addr}, k)
 	seen := map[string]bool{}
 	for i := 0; i < 200 && len(seen) < 2; i++ {
-		// Two tokens: the connection's first dial and one more.
-		lt := newLimitTest(t, &connlimit.Config{Rate: 1, Burst: 2, FailedRate: 1, FailedBurst: 1})
+		// One token: the connection's first dial.
+		lt := newLimitTest(t, &connlimit.Config{Rate: 1, Burst: 1, FailedRate: 1, FailedBurst: 1})
 		lt.h.resolveStrategy = internet.DomainStrategy_USE_IP
-		c := lt.start("u5", name, systemDialer())
-		c.running(t)
+		lt.start("u5", name, systemDialer()).running(t)
 		dialed := fmt.Sprint(k.reset())
 		seen[dialed] = true
-		// A dial more pays the second token: the user has none left.
-		probe := lt.start("u5", tcpDest, systemDialer())
-		switch dialed {
-		case "[192.0.2.1]":
-			probe.running(t)
-			lt.counts(map[string]int64{})
-		case "[[2001:db8::1] 192.0.2.1]":
-			if err := probe.wait(t, 5*time.Second); errors.Cause(err) != connlimit.ErrLimit {
-				t.Fatal("a connection after one that dialed twice: ", err)
-			}
-			lt.counts(map[string]int64{"u5/rate": 1})
-		default:
+		if dialed != "[192.0.2.1]" && dialed != "[[2001:db8::1] 192.0.2.1]" {
 			t.Fatal("dialed ", dialed)
 		}
+		// The token is spent: the user has none left.
+		if err := lt.start("u5", tcpDest, systemDialer()).wait(t, 5*time.Second); errors.Cause(err) != connlimit.ErrLimit {
+			t.Fatal("a connection after one that dialed ", dialed, ": ", err)
+		}
+		lt.counts(map[string]int64{"u5/rate": 1})
 		k.reset()
 	}
 	if len(seen) < 2 {
 		t.Fatal("200 picks were all of one family: ", seen)
 	}
+}
+
+// The node's conntrack guard refuses every new connection with ENETUNREACH
+// (reject with icmpx no-route), as no route does: a name with addresses of
+// both families is dialed once in each, the dials end, and the connection
+// takes one token, as one to an IP does; the guard does not cost its users
+// more.
+func TestGuardRefusalOfANameTakesOneToken(t *testing.T) {
+	k := &testKernel{fail: func(dest net.Destination) syscall.Errno {
+		if dest.Address.IP().Equal(v4Addr) || dest.Address.IP().Equal(v6Addr) {
+			return syscall.ENETUNREACH
+		}
+		return 0
+	}}
+	useKernel(t, []net.IP{v6Addr, v4Addr}, k)
+	lt := newLimitTest(t, &connlimit.Config{Rate: 1, Burst: 2, FailedRate: 1, FailedBurst: 1})
+	lt.h.resolveStrategy = internet.DomainStrategy_USE_IP
+	d := systemDialer()
+	if err := lt.start("u5", name, d).wait(t, 5*time.Second); !goerrors.Is(err, syscall.ENETUNREACH) {
+		t.Fatal("Process returned ", err)
+	}
+	if dialed := fmt.Sprint(k.reset()); d.count() != 2 || dialed != "[[2001:db8::1] 192.0.2.1]" && dialed != "[192.0.2.1 [2001:db8::1]]" {
+		t.Fatal("dialed ", dialed, " in ", d.count(), " dials")
+	}
+	// One token of the two is left, and nothing is owed.
+	lt.start("u5", tcpDest, systemDialer()).running(t)
+	lt.counts(map[string]int64{})
+	if err := lt.start("u5", tcpDest, systemDialer()).wait(t, 5*time.Second); errors.Cause(err) != connlimit.ErrLimit {
+		t.Fatal("a third token: ", err)
+	}
+	lt.counts(map[string]int64{"u5/rate": 1})
 }
 
 // A family found with no route is not dialed again for the connection,
