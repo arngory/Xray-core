@@ -244,50 +244,72 @@ ML-DSA-65 signature with `mldsa65Seed`).
 
 ## 8. XHTTP: what a client past REALITY holds before its UUID
 
-Why: raycontrol's form A is XHTTP in `stream-one` over REALITY (raycontrol `docs/spec/xhttp-a-v1.md`). Every user of
-the service has REALITY's keys, so what a client past REALITY can hold before VLESS reads its UUID must be bounded as
-it is over RAW (§5): each stream of XHTTP is a VLESS connection of its own, and the streams of one connection cost
-the client no handshake.
+Why: raycontrol's form A is XHTTP in `stream-one` over REALITY (raycontrol `docs/spec/xhttp-a-v1.md`). Every user of the
+service has REALITY's keys, so what a client past REALITY can hold before VLESS reads its UUID must be bounded as it is
+over RAW (§5): each stream of XHTTP is a VLESS connection of its own, and the streams of one connection cost the client
+no handshake.
 
-- **`stream-one` takes no request of another mode.** Upstream's server made a session for any request with a session
-  id before it refused the request of the wrong mode: the session lived 30 s after the `400` (a map entry, its upload
-  queue, two goroutines), and a GET with a session id was taken as the session's download, held until the client
-  closed it, since nothing wakes a read from the session's queue. Hook in `transport/internet/splithttp/hub.go`,
-  `ServeHTTP`: with `mode: "stream-one"`, a request with a session id or a seq is answered `400` before
-  `upsertSession`. Other modes, `auto` among them, are as upstream has them.
+- **`stream-one` takes no request of another mode.** Upstream's server made a session for any request with a session id
+  before it refused the request of the wrong mode: the session lived 30 s after the `400` (a map entry, its upload
+  queue, two goroutines), and a GET with a session id was taken as the session's download, held until the client closed
+  it, since nothing wakes a read from the session's queue. Hook in `transport/internet/splithttp/hub.go`, `ServeHTTP`:
+  with `mode: "stream-one"`, a request with a session id or a seq is answered `400` before `upsertSession`. Other modes,
+  `auto` among them, are as upstream has them.
 - **A stream of `stream-one` has the deadlines of its stream.** `splitConn`'s deadlines did nothing, so §5's deadline
   did not reach a stream of XHTTP: a client past REALITY that opened streams and sent nothing more held each until it
   closed it. New: `transport/internet/splithttp/deadline.go`, the deadlines of a server's `stream-one` connection
-  through `http.ResponseController`: for h2 those of the stream (a read deadline fails the read of the request's
-  body; a write deadline resets the stream), for HTTP/1.1 the connection's, for h3 the QUIC stream's. They are set
-  only until `ServeHTTP` returns (a `ResponseWriter` is not to be used after; h2's would panic), and fail after.
-  Hooks: in `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP`
-  sets the field for a request without a session. A stream of another mode reads its session's queue, which no
-  deadline wakes: its deadlines do nothing, as before.
-- **`serverIdleTimeout`: a connection without streams is closed.** The server's `http.Server` had no `IdleTimeout`
-  and `HTTP2Config` (`h2Params`) has none, so a connection of h2 that had no stream stayed open until the client
-  closed it. New setting `serverIdleTimeout` of `xhttpSettings` (seconds; `0`, the default, for none, as upstream;
-  negative refused): the `IdleTimeout` of the server's `http.Server`, for h2 and HTTP/1.1, not h3 (QUIC has its own,
+  through `http.ResponseController`: for h2 those of the stream (a read deadline fails the read of the request's body; a
+  write deadline resets the stream), for HTTP/1.1 the connection's, for h3 the QUIC stream's. They are set only until
+  `ServeHTTP` returns (a `ResponseWriter` is not to be used after; h2's would panic), and fail after. Hooks: in
+  `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP` sets the field
+  for a request without a session. A stream of another mode reads its session's queue, which no deadline wakes: its
+  deadlines do nothing, as before.
+- **`serverIdleTimeout`: a connection without streams is closed.** The server's `http.Server` had no `IdleTimeout` and
+  `HTTP2Config` (`h2Params`) has none, so a connection of h2 that had no stream stayed open until the client closed it.
+  New setting `serverIdleTimeout` of `xhttpSettings` (seconds; `0`, the default, for none, as upstream; negative
+  refused): the `IdleTimeout` of the server's `http.Server`, for h2 and HTTP/1.1, not h3 (QUIC has its own,
   `quicParams`). Hooks: `serverIdleTimeout = 31` in `transport/internet/splithttp/config.proto` (`config.pb.go`
   generated, `go run ./infra/vprotogen/main.go -pwd .`); the field, its check and its copy in
-  `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. The default stays `0`. A value set
-  should be above the 300 s `ConnIdleTimeout` of Xray's client (`common/net/net.go`), so that the idle client closes
+  `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. The default stays `0`. A value
+  set should be above the 300 s `ConnIdleTimeout` of Xray's client (`common/net/net.go`), so that the idle client closes
   first: at the same value the server's GOAWAY can meet a `stream-one` request the client just opened on a reused
   connection, which it cannot retry (its body is a pipe). raycontrol's `xhttp-a-v1` §9 proposes 600 s.
-- **Closing a stream of `stream-one` does not wait for a write in flight.** `RemoveUser` (§1) closes a user's
-  connection over XHTTP by its `splitConn`, the stream. Its close took the lock that a write holds while h2 blocks it
-  on the window of a client that does not read: `RemoveUser` waited for that write, for good, and every `AddUser` and
-  `RemoveUser` of the inbound behind it. Hook in `hub.go`: `httpServerConn` gets `abort`, set for a request without a
-  session; when its `Close` finds the lock held, it first sets the stream's write deadline in the past
-  (`deadline.go`, `abortWrite`), which for h2 resets the stream and ends the write. A close with no write in flight
-  is as before.
-- **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead
-  of a panic at each session the server makes (the session's channel is made with that length).
+- **Closing a stream of `stream-one` does not wait for a write in flight.** `RemoveUser` (§1) closes a user's connection
+  over XHTTP by its `splitConn`, the stream. Its close took the lock that a write holds while h2 blocks it on the window
+  of a client that does not read: `RemoveUser` waited for that write, for good, and every `AddUser` and `RemoveUser` of
+  the inbound behind it. Hook in `hub.go`: `httpServerConn` gets `abort`, set for a request without a session; when its
+  `Close` finds the lock held, it first sets the stream's write deadline in the past (`deadline.go`, `abortWrite`),
+  which for h2 resets the stream and ends the write. A close with no write in flight is as before.
+- **Streams before their UUID: per connection and per source.** Upstream counted nothing: a client past REALITY could
+  open streams on one connection as fast as h2 lets it, each a VLESS connection and a VLESS Encryption handshake before
+  its UUID. New: `transport/internet/splithttp/preauth.go`. A request without a session, before its `200` and before it
+  is given to the inbound, takes
+  - a place among the streams of its connection that wait for their UUID: 128 at once (`http.Server.ConnContext` gives
+    each connection its count; h3 has none);
+  - a token of its source's bucket: 50 a second, 1000 at most, by the address of `request.RemoteAddr` (the connection's,
+    PROXY's when the listener takes it; never `X-Forwarded-For`), an IPv4 address or an IPv6 /64. The buckets of a
+    listener are kept in two generations of 65,536 sources at most, turned once a minute or when the newer is full; a
+    source forgotten has a full bucket, as it would have after 20 s alone. An address that is not one (a unix socket
+    without PROXY) has no bucket.
+
+  Past either it is answered `429`, with the headers and padding of any response, and nothing else is done: a clean end
+  of the stream (no `RST_STREAM`). The place is given back when VLESS has found the user (`splitConn`'s `Authenticated`,
+  which `Process` calls through an interface on the connection from before VLESS Encryption) or when `ServeHTTP`
+  returns, whichever is first. The numbers are raycontrol's starting ones (`xhttp-a-v1` §9), constants at the top of
+  `preauth.go`, not settings. Hooks: in `hub.go`, the `buckets` field of `requestHandler` (made in `ListenXH`),
+  `ConnContext` of the server, the check at the top of the branch that gives a stream to the inbound (for a request
+  without a session) and `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in
+  `proxy/vless/inbound/inbound.go`, `Process`, the call once the user is found. Not for other uses of XHTTP: an inbound
+  other than VLESS never says `Authenticated`, so over XHTTP its streams of `stream-one` count for their life (128 at
+  once on a connection, where Go's h2 takes 250), and every new one takes a token; a stream-down GET of the other modes
+  is not limited.
+- **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead of
+  a panic at each session the server makes (the session's channel is made with that length).
 
 ### Tests
 
-`go test -race ./transport/internet/splithttp/ -run 'StreamOne|ServerIdle|REALITY'`, `go test -race ./proxy/vless/inbound/`,
-`go test ./infra/conf/ -run TestXHTTP`
+`go test -race ./transport/internet/splithttp/ -run 'StreamOne|ServerIdle|REALITY|PreAuth'`, `go test -race
+./proxy/vless/inbound/`, `go test ./infra/conf/ -run TestXHTTP`
 
 - `streamone_test.go`: POST and GET with a session id, with a seq and without: `400`, no session, no goroutine, nothing
   given to the inbound; a request of `stream-one` is taken. It fails without the hook.
@@ -298,17 +320,26 @@ the client no handshake.
   XHTTP; upstream's `splithttp_test.go` has none):
   - `deadline_test.go`: a client past REALITY that opens a stream and sends nothing is dropped at the deadline, its
     stream closed. It hangs without the deadlines.
-  - `userconns_transport_test.go`: `RemoveUser` closes the user's streams, in each mode of VLESS Encryption, and
-    not another user's; with a client that does not read, it does not wait, both once the stalled write has failed
-    and while it is in flight. The last hangs without `abort`.
-- `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the
-  client in `auto` (which picks `stream-one` over REALITY).
+  - `userconns_transport_test.go`: `RemoveUser` closes the user's streams, in each mode of VLESS Encryption, and not
+    another user's; with a client that does not read, it does not wait, both once the stalled write has failed and while
+    it is in flight. The last hangs without `abort`.
+  - `TestXHTTPPreAuthStreams`: on one connection, two streams of a user, then 130 silent ones: 128 taken, 2 `429`.
+    Without the call in `Process`, 126 are taken. `preauth_test.go`: `Process` calls `Authenticated` once the user is
+    found, not for an unknown UUID.
+- `splithttp/preauth_test.go`: over h2c, 133 silent streams on one connection, 128 taken and 5 answered `429` with the
+  padding; another connection has its own 128; `Authenticated` (twice is once) and a stream that ends give the place
+  back. On a clock of the test's, a source's bucket: 1000 taken then `429`, by address not port, IPv4 mapped or not,
+  IPv6 by /64, `X-Forwarded-For` ignored even when trusted, 50 more a second, full after an hour; the two generations
+  and their bound. Without the check, all are taken.
+- `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
+  in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a
   second; without it, it is open after three. `infra/conf/xhttp_fork_test.go`: the setting, in `extra` too, and a
   negative one refused; a negative `scMaxBufferedPosts` refused, in `extra` too (taken without the check).
 
 Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
-TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this section's changes.
+TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this
+section's changes.
 
 ## Who pins it
 

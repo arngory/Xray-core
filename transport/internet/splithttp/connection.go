@@ -14,6 +14,15 @@ type splitConn struct {
 	onClose    func()
 	// fork: the deadlines of a stream-one connection on the server, its stream's; nil elsewhere (FORK.md, 8).
 	deadlines *streamDeadlines
+	// fork: lets the stream go from those that wait for their UUID; nil elsewhere (FORK.md, 8).
+	authenticated func()
+}
+
+// Authenticated is called by VLESS once it found the user of the connection (FORK.md, 8).
+func (c *splitConn) Authenticated() {
+	if c.authenticated != nil {
+		c.authenticated()
+	}
 }
 
 func (c *splitConn) Write(b []byte) (int, error) {

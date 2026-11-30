@@ -43,6 +43,7 @@ type requestHandler struct {
 	sessions       sync.Map
 	localAddr      net.Addr
 	socketSettings *internet.SocketConfig
+	buckets        *sourceBuckets // fork: of new streams before their UUID, by source (FORK.md, 8)
 }
 
 type httpSession struct {
@@ -359,6 +360,19 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 		writer.WriteHeader(http.StatusOK)
 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
+		// fork: a stream of stream-one waits for its UUID within the limits of its connection and its source,
+		// or is answered 429 (FORK.md, 8).
+		var authenticated func()
+		if sessionId == "" {
+			var ok bool
+			if authenticated, ok = h.admitPreAuth(request); !ok {
+				errors.LogInfo(context.Background(), "too many streams before their UUID from ", request.RemoteAddr)
+				writer.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			defer authenticated()
+		}
+
 		if sessionId != "" {
 			// after GET is done, the connection is finished. disable automatic
 			// session reaping, and handle it in defer
@@ -402,6 +416,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			conn.deadlines = newStreamDeadlines(writer)
 			defer conn.deadlines.end()
 			httpSC.abort = conn.deadlines.abortWrite
+			conn.authenticated = authenticated
 		}
 
 		h.ln.addConn(stat.Connection(&conn))
@@ -482,6 +497,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		sessionMu:      &sync.Mutex{},
 		sessions:       sync.Map{},
 		socketSettings: streamSettings.SocketSettings,
+		buckets:        newSourceBuckets(),
 	}
 	tlsConfig := getTLSConfig(streamSettings)
 	l.isH3 = len(tlsConfig.NextProtos) == 1 && tlsConfig.NextProtos[0] == "h3"
@@ -596,6 +612,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 			Protocols:         protocols,
 			HTTP2:             http2Config,
 			IdleTimeout:       time.Duration(l.config.ServerIdleTimeout) * time.Second, // fork (FORK.md, 8)
+			ConnContext:       preAuthConnContext,                                      // fork (FORK.md, 8)
 		}
 		go func() {
 			if err := l.server.Serve(l.listener); err != nil {

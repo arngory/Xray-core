@@ -553,6 +553,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	inbound.User = request.User
 	inbound.VlessRoute = net.PortFromBytes(userSentID[6:8])
 
+	// fork: the user is found; a stream of XHTTP leaves those of its connection that wait for their UUID
+	// (FORK.md, 8).
+	if a, ok := iConn.(interface{ Authenticated() }); ok {
+		a.Authenticated()
+	}
+
 	account := request.User.Account.(*vless.MemoryAccount)
 
 	// Track the connection under its user so that RemoveUser can close it,

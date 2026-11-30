@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
+	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
@@ -52,6 +54,16 @@ type xhttpListener struct {
 }
 
 func listenXHTTP(t *testing.T, realityServer *reality.Config) *xhttpListener {
+	// As the listener does, and waited for: else REALITY's first handshake
+	// to the target may sleep 5 s for it.
+	goreality.DetectPostHandshakeRecordsLens(realityServer.GetREALITYConfig())
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if v, _ := goreality.GlobalPostHandshakeRecordsLens.Load(realityServer.Dest + " localhost 2"); v != nil {
+			if _, ok := v.([]int); ok {
+				break
+			}
+		}
+	}
 	port := tcp.PickPort()
 	l := &xhttpListener{
 		addr:  &gonet.TCPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: int(port)},
@@ -109,13 +121,23 @@ func dialXHTTP(raw gonet.Conn, realityClient *reality.Config) (gonet.Conn, error
 	if err != nil {
 		return nil, err
 	}
-	resp, body, err := openStream(cc, "")
+	conn, err := streamConn(cc, func() { tc.Close() })
 	if err != nil {
 		tc.Close()
+	}
+	return conn, err
+}
+
+// streamConn opens a stream of stream-one on cc and returns it as a
+// connection; its close calls closed.
+func streamConn(cc *http2.ClientConn, closed func()) (gonet.Conn, error) {
+	resp, body, err := openStream(cc, "")
+	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		tc.Close()
+		body.Close()
+		resp.Body.Close()
 		return nil, errors.New("XHTTP: " + resp.Status)
 	}
 	// A pipe for the deadlines and the close of a net.Conn.
@@ -128,7 +150,7 @@ func dialXHTTP(raw gonet.Conn, realityClient *reality.Config) (gonet.Conn, error
 		io.Copy(body, server)
 		body.Close()
 		resp.Body.Close()
-		tc.Close()
+		closed()
 	}()
 	return client, nil
 }
@@ -148,4 +170,46 @@ func openStream(cc *http2.ClientConn, sessionId string) (*http.Response, *io.Pip
 		return nil, nil, err
 	}
 	return resp, pw, nil
+}
+
+// TestXHTTPPreAuthStreams: of the streams of a connection, those whose user
+// VLESS found leave the 128 that may wait for their UUID.
+func TestXHTTPPreAuthStreams(t *testing.T) {
+	realityServer, realityClient := newREALITY(t, newTLSConfig(t))
+	u := newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")
+	h := newHandler(newValidator(t, u))
+	ln := listenXHTTP(t, realityServer)
+	serveOn(t, h, &testDispatcher{}, ln, nil)
+
+	raw, err := gonet.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	addr := raw.RemoteAddr().(*gonet.TCPAddr)
+	tc, err := reality.UClient(raw, realityClient, context.Background(), net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc, err := (&http2.Transport{}).NewClientConn(tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two streams of the user, then silent ones.
+	for range 2 {
+		mustConnectWith(t, func() (gonet.Conn, error) { return streamConn(cc, func() {}) }, u)
+	}
+	statuses := make(map[int]int)
+	for range 130 {
+		resp, body, err := openStream(cc, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { body.Close(); resp.Body.Close() })
+		statuses[resp.StatusCode]++
+	}
+	if statuses[http.StatusOK] != 128 || statuses[http.StatusTooManyRequests] != 2 {
+		t.Fatal("statuses: ", statuses)
+	}
 }
