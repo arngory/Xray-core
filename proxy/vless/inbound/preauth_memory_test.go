@@ -72,11 +72,12 @@ func TestXHTTPPreAuthMemory(t *testing.T) {
 				t.Fatal(mode, ", N = ", n, ": ", err, "\n", string(out))
 			}
 			var m preAuthMemory
-			if _, err := fmt.Sscanf(string(out[bytes.Index(out, []byte("memory "))+len("memory "):]), "%g %g %g", &m.heap, &m.stack, &m.goroutines); err != nil {
+			if _, err := fmt.Sscanf(string(out[bytes.Index(out, []byte("memory "))+len("memory "):]), "%g %g %g %g", &m.heap, &m.stack, &m.goroutines, &m.conn); err != nil {
 				t.Fatal(mode, ", N = ", n, ": ", err, "\n", string(out))
 			}
-			t.Logf("%s, N = %d: %.0f bytes (%.1f KiB) a stream: heap %.1f KiB, stacks %.1f KiB; %.2f goroutines",
-				mode, n, m.heap+m.stack, (m.heap+m.stack)/1024, m.heap/1024, m.stack/1024, m.goroutines)
+			t.Logf("%s, N = %d: %.0f bytes (%.1f KiB) a stream: heap %.1f KiB, stacks %.1f KiB; %.2f goroutines; "+
+				"a connection %.1f KiB", mode, n, m.heap+m.stack, (m.heap+m.stack)/1024, m.heap/1024, m.stack/1024,
+				m.goroutines, m.conn/1024)
 		}
 	}
 }
@@ -89,11 +90,12 @@ func TestXHTTPPreAuthMemoryServer(t *testing.T) {
 	}
 	n, _ := strconv.Atoi(os.Getenv(memNEnv))
 	m := measurePreAuthMemory(t, os.Getenv(memModeEnv), n)
-	fmt.Println("memory", m.heap, m.stack, m.goroutines)
+	fmt.Println("memory", m.heap, m.stack, m.goroutines, m.conn)
 }
 
-// preAuthMemory is what a stream holds: HeapInuse and StackInuse, and goroutines.
-type preAuthMemory struct{ heap, stack, goroutines float64 }
+// preAuthMemory is what a stream holds: HeapInuse and StackInuse, and
+// goroutines; and what a connection of h2c without streams holds.
+type preAuthMemory struct{ heap, stack, goroutines, conn float64 }
 
 func measurePreAuthMemory(t *testing.T, mode string, n int) preAuthMemory {
 	config := xhttpConfig()
@@ -151,6 +153,16 @@ func measurePreAuthMemory(t *testing.T, mode string, n int) preAuthMemory {
 		}
 	}()
 
+	measure := func() preAuthMemory {
+		time.Sleep(500 * time.Millisecond) // the server's goroutines settle
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return preAuthMemory{heap: float64(m.HeapInuse), stack: float64(m.StackInuse), goroutines: float64(runtime.NumGoroutine())}
+	}
+	idle := measure()
+
 	cmd := exec.Command(os.Args[0], "-test.run=^TestXHTTPPreAuthMemoryClient$")
 	cmd.Env = append(os.Environ(),
 		memServerEnv+"=", memClientEnv+"="+ln.Addr().String(), memModeEnv+"="+mode, memNEnv+"="+strconv.Itoa(n), memKeyEnv+"="+hex.EncodeToString(key))
@@ -172,14 +184,6 @@ func measurePreAuthMemory(t *testing.T, mode string, n int) preAuthMemory {
 		t.Fatal("the client did not say ", want)
 	}
 
-	measure := func() preAuthMemory {
-		time.Sleep(500 * time.Millisecond) // the server's goroutines settle
-		runtime.GC()
-		runtime.GC()
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		return preAuthMemory{float64(m.HeapInuse), float64(m.StackInuse), float64(runtime.NumGoroutine())}
-	}
 	expect("conns")
 	before := measure()
 	io.WriteString(stdin, "go\n")
@@ -191,9 +195,10 @@ func measurePreAuthMemory(t *testing.T, mode string, n int) preAuthMemory {
 	}
 	after := measure()
 	return preAuthMemory{
-		(after.heap - before.heap) / float64(n),
-		(after.stack - before.stack) / float64(n),
-		(after.goroutines - before.goroutines) / float64(n),
+		heap:       (after.heap - before.heap) / float64(n),
+		stack:      (after.stack - before.stack) / float64(n),
+		goroutines: (after.goroutines - before.goroutines) / float64(n),
+		conn:       (before.heap + before.stack - idle.heap - idle.stack) / float64((n+memStreamsPerConn-1)/memStreamsPerConn),
 	}
 }
 

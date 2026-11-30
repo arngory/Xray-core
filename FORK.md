@@ -397,7 +397,28 @@ no handshake.
   Encryption; 34 to 39 KiB in VLESS Encryption's read of the client's hello; 47 to 54 KiB once its 1-RTT handshake is
   done, in the read of the first 8 KiB over it, with the ticket's session (§9). Two goroutines a stream (h2's handler,
   VLESS's `Process`), 12 to 18 KiB of stacks of it. Twice the ~20 KiB `xhttp-a-v1` §9 estimated. Not in it: what a
-  connection holds (h2's and REALITY's, in the baseline), and the inbound's worker (its context and session).
+  connection holds (h2's and REALITY's, in the baseline), and the inbound's worker (its context and session). A
+  connection of h2c without streams, measured the same way: 31 to 36 KiB with 40 connections (54 to 76 KiB with 10,
+  noisier); REALITY's TLS state on top of it is not measured.
+
+  That is the idle cost, what a stream holds when its client sends nothing more. **What a client can make a stream
+  hold**, on purpose, adds:
+  - the client's padding (§9): up to 64 KiB, if it sends that much; the key exchange is capped at 1232 bytes;
+  - its request's data that the server has not read, in h2's buffer of the stream: up to the stream's window, and a
+    connection's streams together up to the connection's. The server is not always reading: its hello waits for a
+    window the client opens, or for the gaps of its padding. With `xhttp-a-v1` §9's `h2Params` (3 MiB a connection,
+    512 KiB a stream), some 24 KiB a stream at 128 a connection, and 512 KiB with one stream a connection; with Go's
+    defaults (1 MiB and 1 MiB), 8 KiB and 1 MiB;
+  - the connection's own, when the client opens one stream a connection: the ceiling counts streams, not
+    connections, and nothing else at Xray caps a source's connections (raycontrol's front limits new TCP of an address,
+    `conn-limit-v1`);
+  - the GC's headroom: with `GOGC` 100 the heap grows to twice what is live before a collection; under the Go limit
+    (§6) it collects sooner instead, at the cost of CPU. Live bytes are to be counted against half the limit or so.
+
+  So a stream before its UUID costs some 54 + 64 + 24 ≈ 142 KiB at 128 a connection with §9's `h2Params`, and some
+  54 + 64 + 512 + 35 ≈ 665 KiB, plus REALITY's, with one a connection: 2048 of them are some 280 MiB or 1.3 GiB. The
+  stream's window is the most of it; a smaller `MaxReceiveBufferPerStream` lowers it. raycontrol is to size its
+  ceiling from this worst case, not from the idle cost.
 
   `serverPreAuthExempt`: prefixes (CIDR) or addresses whose sources have a bucket of their own numbers,
   `serverPreAuthExemptRate` a second and `serverPreAuthExemptBurst` at most. Left out, each is ten times the others'
@@ -542,6 +563,31 @@ an address slow that; over XHTTP (§8) the streams of a connection cost no REALI
   takes them at their time to the second; a session evicted by a hook between the lookup and the key: the handshake gets
   the answer to an expired ticket and the count does not grow (without the mark it passes); handshakes at once on shared
   tickets with evictions keep the count equal to the table.
+- **What a 1-RTT hello may make the server hold.** The server reads the hello in pieces: the IV and the relays
+  (`16 + RelaysLength`, fixed by its own keys: 1104 bytes with one ML-KEM-768 key), the length of the key exchange
+  (18), the key exchange, and, after its own hello, the length of the client's padding (18) and the padding. Two
+  lengths are the client's: upstream made each buffer at the length the client declared, up to 65,535, and waited in
+  `io.ReadFull` until the handshake's deadline, so anyone with the link's public key made each stream before its UUID
+  hold 64 KiB for an 18-byte header. Now:
+  - The key exchange is at most `maxPfsKeyExchangeLength`, 1184 + 32 + 16 = 1232: the fork's client sends exactly its
+    ML-KEM-768 encapsulation key, its X25519 key and the tag (`client.go`, `pfsKeyExchangeLength` is 18 + 1184 + 32 +
+    16, whatever its keys and padding). Past it, the error of a bad hello (`too long length`): the handshake fails and
+    the connection is closed, as for a key exchange too short. Upstream took more for "more public keys in a future
+    version"; a client of such a version would be refused here.
+  - The padding cannot be capped below what the protocol takes. It is the client's own (`ClientInstance.Init`'s
+    padding); the server's padding string is for the server's hello only, the two need not agree, and the server never
+    learns the client's. `ParsePadding` takes a sum of lengths up to 65,553, so a record of up to 65,535, which is what
+    its 16-bit length carries: the whole hello is then 16 + 1088 + 1250 + 65,553 = 67,907 bytes, read in its pieces,
+    never at once. So the padding is read into a buffer that grows as it comes (`readGrowing`, from 4 KiB, doubling, to
+    the length declared): a length declared costs what the client sends, and to make a stream hold 64 KiB it sends
+    64 KiB.
+
+  Hooks in `server.go`: the check after `too short length`, the constant and `readGrowing` at the end of the file.
+  Tests: `proxy/vless/encryption/hello_test.go`. A hello crafted as the client writes it, its key exchange of 1232
+  bytes, is answered; of 1233 and 65,535, only its header sent, refused at once (without the cap, the server waits for
+  the rest); of 1231, refused. A client of the fork with the largest padding `ParsePadding` takes (`100-65553-65553`;
+  one more is refused) connects in each mode of XOR. A client that declares 65,535 bytes of padding and sends none: no
+  read of the server is given more than 4 KiB (without `readGrowing`, one of 65,535).
 
 ## Who pins it
 
