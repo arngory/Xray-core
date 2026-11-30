@@ -93,15 +93,18 @@ Hooks in upstream's files:
     and sent no SYN, that is, a route lookup finds no route to the address picked (`FamilyPick.NoRoute`: the connect of
     a UDP socket, which sends nothing, with the dial's source address, `sockopt.mark` and `sockopt.interface` and the
     dialer controllers; only after ENETUNREACH). Any doubt pays: a route, the lookup failing otherwise, a system dialer
-    not the default one. ENETUNREACH with a route is a router's ICMP net unreachable (ICMPv6 no route) answering a SYN
-    that went (`tcp_v4_err`, `tcp_v6_err` in SYN_SENT), or a local `reject`: so a dial never sends more than one SYN a
-    token. One such reject is the conntrack guard (raycontrol `docs/spec/conn-limit-v1.md` §6.3), which refuses with
-    `reject with icmpx no-route`, an ENETUNREACH: under it a connection to a name of both families takes two tokens, one
-    to an IP one. That is accepted: the guard is for an outage, and one SYN a token matters more. A connection has one
-    unpaid dial at most, as a family once found unreachable is not steered to again. A failure is charged as any. The
-    name is looked up again for each dial; if the records change between lookups to only the dead family, the next error
-    sees one family and ends the dials as for such a name. `happyEyeballs` would race all of a name's addresses under
-    one token (conn-limit-v1 §10.2 item 9). An IP, and a name of one family, stay as they were;
+    not the default one. A socket option the lookup cannot apply (`sockopt.mark` without CAP_NET_ADMIN, say) fails every
+    lookup: safe, but on such a node the switch is never free. The lookup is UDP's and the dial TCP's: policy rules on
+    `ipproto` or `dport` may route them differently, and the lookup then speaks of another route; raycontrol has none.
+    ENETUNREACH with a route is a router's ICMP net unreachable (ICMPv6 no route) answering a SYN that went
+    (`tcp_v4_err`, `tcp_v6_err` in SYN_SENT), or a local `reject`: so a dial never sends more than one SYN a token. One
+    such reject is the conntrack guard (raycontrol `docs/spec/conn-limit-v1.md` §6.3), which refuses with `reject with
+    icmpx no-route`, an ENETUNREACH: under it a connection to a name of both families takes two tokens, one to an IP
+    one. That is accepted: the guard is for an outage, and one SYN a token matters more. A connection has one unpaid
+    dial at most, as a family once found unreachable is not steered to again. A failure is charged as any. The name is
+    looked up again for each dial; if the records change between lookups to only the dead family, the next error sees
+    one family and ends the dials as for such a name. `happyEyeballs` would race all of a name's addresses under one
+    token (conn-limit-v1 §10.2 item 9). An IP, and a name of one family, stay as they were;
   - `lease.done()` before each of the two `h.blackhole` calls: a blackholed connection holds no place for its 30 to
     90 s;
   - `lease.evictable(timer)` after the idle timer is made;
@@ -133,8 +136,9 @@ holds its place but its pairs are not seen (it never gives way either). raycontr
 - `app/policy`, `infra/conf`, `app/dispatcher`: the limiter of a level and its counters, the JSON, `admit`.
 - `proxy/freedom/limit_test.go`, `eperm_test.go`: `Process` with a dialer and a clock of the test's; for a name's
   families, `DialSystem` itself over a resolver, a kernel and routes of the test's.
-- `transport/internet/family_test.go`: the pick is the first `DialSystem`'s alone; the route lookup: a socket option
-  that fails to apply counts as a route; run it under `unshare -rn` too, a node without routes, where it finds none.
+- `transport/internet/family_test.go`: the pick is the first `DialSystem`'s alone; the route lookup. Where there is no
+  route to `2001:db8::1` the lookup finds none, and a socket option that fails to apply counts as a route; on a host
+  with a route that part runs again under `unshare -rn` (loopback up, with `ip`), and is skipped where that cannot run.
 - `proxy/freedom/limit_inbound_test.go`: a whole Xray in the test's process, a VLESS inbound to freedom, the client
   spoken by the test (VLESS, mux, XUDP) or, once, an Xray client over REALITY and Vision: what a client sees at each
   limit, the counters through `StatsService`, the log, and that nothing changes without `limits`. One test waits the

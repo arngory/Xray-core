@@ -4,7 +4,10 @@ import (
 	"context"
 	go_errors "errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -86,11 +89,11 @@ func TestFamilyPickIsTheFirstDialsAlone(t *testing.T) {
 	}
 }
 
-// The route lookup is the dial's: a route to loopback; the dial's socket
-// options applied, and one that fails to apply counts as a route (any
-// doubt pays); no pick, or a system dialer of another kind, is a route.
-// On a node without an IPv6 route (as under unshare -rn) there is none to
-// 2001:db8::1.
+// The route lookup is the dial's: a route to loopback; no pick, or a
+// system dialer of another kind, is a route. Where there is no route to
+// 2001:db8::1 (a node without IPv6, or a network namespace of the test's
+// own: unshare -rn), the lookup finds none, and the dial's socket options
+// are applied: one that fails to apply counts as a route (any doubt pays).
 func TestFamilyPickNoRoute(t *testing.T) {
 	if (&FamilyPick{Picked: net.LocalHostIP, sockopt: &SocketConfig{}}).NoRoute(443) {
 		t.Fatal("no route to 127.0.0.1")
@@ -99,12 +102,19 @@ func TestFamilyPickNoRoute(t *testing.T) {
 		t.Fatal("no pick, no route")
 	}
 	v6 := net.ParseAddress("2001:db8::1")
-	_, err := net.Dial("udp", "[2001:db8::1]:443")
-	routeless := go_errors.Is(err, syscall.ENETUNREACH)
-	if got := (&FamilyPick{Picked: v6}).NoRoute(443); got != routeless {
-		t.Fatal("no route to 2001:db8::1: ", got, ", a plain socket's connect: ", err)
+	if conn, err := net.Dial("udp", "[2001:db8::1]:443"); !go_errors.Is(err, syscall.ENETUNREACH) {
+		if err == nil {
+			conn.Close()
+		}
+		if os.Getenv(routelessEnv) != "" {
+			t.Fatal("a route to 2001:db8::1 in the test's network namespace: ", err)
+		}
+		runRouteless(t, "TestFamilyPickNoRoute")
+		return
 	}
-	t.Log("a route to 2001:db8::1: ", !routeless)
+	if !(&FamilyPick{Picked: v6}).NoRoute(443) {
+		t.Fatal("a route to 2001:db8::1, where a plain socket's connect finds none")
+	}
 	if runtime.GOOS == "linux" {
 		bad := &SocketConfig{Interface: "no-such-if0"}
 		if (&FamilyPick{Picked: v6, sockopt: bad}).NoRoute(443) {
@@ -113,7 +123,28 @@ func TestFamilyPickNoRoute(t *testing.T) {
 	}
 	UseAlternativeSystemDialer(&refusingSystemDialer{})
 	defer UseAlternativeSystemDialer(nil)
-	if routeless && (&FamilyPick{Picked: v6}).NoRoute(443) {
+	if (&FamilyPick{Picked: v6}).NoRoute(443) {
 		t.Fatal("no route under a system dialer not the default one")
 	}
+}
+
+// routelessEnv marks a test run in a network namespace without routes.
+const routelessEnv = "XRAY_TEST_ROUTELESS"
+
+// runRouteless runs the test again in a network namespace of its own,
+// with loopback up and no other route (unshare -rn, ip link set lo up), or
+// skips it where the host has no unprivileged user namespaces or no ip.
+func runRouteless(t *testing.T, name string) {
+	const up = `ip link set lo up && exec "$@"`
+	unshare, err := exec.LookPath("unshare")
+	if runtime.GOOS != "linux" || err != nil || exec.Command(unshare, "-rn", "sh", "-c", up, "sh", "true").Run() != nil {
+		t.Skip("a route to 2001:db8::1 here, and no network namespace without one (unshare -rn, ip link set lo up)")
+	}
+	cmd := exec.Command(unshare, "-rn", "sh", "-c", up, "sh", os.Args[0], "-test.run", "^"+name+"$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), routelessEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+name) {
+		t.Fatalf("under unshare -rn: %v\n%s", err, out)
+	}
+	t.Log("a route to 2001:db8::1 here: the route lookup ran under unshare -rn")
 }
