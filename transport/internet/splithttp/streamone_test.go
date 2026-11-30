@@ -25,6 +25,7 @@ func newTestHandler(config *Config, addConn func(stat.Connection)) *requestHandl
 		path:      config.GetNormalizedPath(),
 		ln:        &Listener{config: config, addConn: addConn},
 		sessionMu: &sync.Mutex{},
+		buckets:   newSourceBuckets(config),
 	}
 }
 

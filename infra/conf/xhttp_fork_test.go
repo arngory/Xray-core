@@ -56,3 +56,32 @@ func TestXHTTPScMaxBufferedPosts(t *testing.T) {
 		}
 	}
 }
+
+func TestXHTTPServerPreAuth(t *testing.T) {
+	for _, c := range []struct {
+		json                  string
+		streams, rate, burst  int32
+		normStreams, normRate int32
+	}{
+		{`{}`, 0, 0, 0, 128, 50},
+		{`{"serverPreAuthStreams": 256, "serverPreAuthRate": 100, "serverPreAuthBurst": 2000}`, 256, 100, 2000, 256, 100},
+		{`{"serverPreAuthStreams": 0, "serverPreAuthRate": 0}`, -1, -1, 0, 0, 0},
+		{`{"extra": {"serverPreAuthStreams": 0}}`, -1, 0, 0, 0, 50},
+	} {
+		x, err := buildXHTTP(t, c.json)
+		if err != nil {
+			t.Fatal(c.json, ": ", err)
+		}
+		if x.ServerPreAuthStreams != c.streams || x.ServerPreAuthRate != c.rate || x.ServerPreAuthBurst != c.burst {
+			t.Error(c.json, ": ", x.ServerPreAuthStreams, " ", x.ServerPreAuthRate, " ", x.ServerPreAuthBurst)
+		}
+		if x.GetNormalizedServerPreAuthStreams() != c.normStreams || x.GetNormalizedServerPreAuthRate() != c.normRate {
+			t.Error(c.json, ": normalized ", x.GetNormalizedServerPreAuthStreams(), " ", x.GetNormalizedServerPreAuthRate())
+		}
+	}
+	for _, name := range []string{"serverPreAuthStreams", "serverPreAuthRate", "serverPreAuthBurst"} {
+		if _, err := buildXHTTP(t, `{"`+name+`": -1}`); err == nil || !strings.Contains(err.Error(), name) {
+			t.Error(name, " negative: ", err)
+		}
+	}
+}

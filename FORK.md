@@ -284,25 +284,38 @@ no handshake.
   open streams on one connection as fast as h2 lets it, each a VLESS connection and a VLESS Encryption handshake before
   its UUID. New: `transport/internet/splithttp/preauth.go`. A request without a session, before its `200` and before it
   is given to the inbound, takes
-  - a place among the streams of its connection that wait for their UUID: 128 at once (`http.Server.ConnContext` gives
-    each connection its count; h3 has none);
-  - a token of its source's bucket: 50 a second, 1000 at most, by the address of `request.RemoteAddr` (the connection's,
-    PROXY's when the listener takes it; never `X-Forwarded-For`), an IPv4 address or an IPv6 /64. The buckets of a
-    listener are kept in two generations of 65,536 sources at most, turned once a minute or when the newer is full; a
-    source forgotten has a full bucket, as it would have after 20 s alone. An address that is not one (a unix socket
-    without PROXY) has no bucket.
+  - a place among the streams of its connection that wait for their UUID: `serverPreAuthStreams`, 128 by default
+    (`http.Server.ConnContext` gives each connection its count; h3 has none);
+  - a token of its source's bucket: `serverPreAuthRate` a second, `serverPreAuthBurst` at most, 50 and 1000 by default,
+    by the address of `request.RemoteAddr` (the connection's, PROXY's when the listener takes it; never
+    `X-Forwarded-For`, which a client writes), an IPv4 address or an IPv6 /64. The buckets of a listener are kept in two
+    generations of 65,536 sources at most, turned when the newer is full or a generation old (a minute, or the time an
+    empty bucket takes to fill if longer); a source forgotten has a full bucket, as it would have had anyway. A request
+    without a source has no bucket, and keeps the limit of its connection: a unix socket without PROXY
+    (`internet.UnixConnWrapper` gives `0.0.0.0:0`), `@`, empty, an unspecified address. One bucket for all of them would
+    throttle every client behind them together.
 
-  Past either it is answered `429`, with the headers and padding of any response, and nothing else is done: a clean end
-  of the stream (no `RST_STREAM`). The place is given back when VLESS has found the user (`splitConn`'s `Authenticated`,
-  which `Process` calls through an interface on the connection from before VLESS Encryption) or when `ServeHTTP`
-  returns, whichever is first. The numbers are raycontrol's starting ones (`xhttp-a-v1` §9), constants at the top of
-  `preauth.go`, not settings. Hooks: in `hub.go`, the `buckets` field of `requestHandler` (made in `ListenXH`),
-  `ConnContext` of the server, the check at the top of the branch that gives a stream to the inbound (for a request
-  without a session) and `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in
-  `proxy/vless/inbound/inbound.go`, `Process`, the call once the user is found. Not for other uses of XHTTP: an inbound
-  other than VLESS never says `Authenticated`, so over XHTTP its streams of `stream-one` count for their life (128 at
-  once on a connection, where Go's h2 takes 250), and every new one takes a token; a stream-down GET of the other modes
-  is not limited.
+  Past either it is answered `429`, with the headers and padding of any response, and nothing else is done. Go's h2 ends
+  that response with its HEADERS and then resets the stream with `NO_ERROR`, as for any complete response whose request
+  is still open (RFC 9113 §8.1): neither `REFUSED_STREAM` nor `INTERNAL_ERROR`. The place is given back when VLESS has
+  found the user (`splitConn`'s `Authenticated`, which `Process` calls through an interface on the connection from
+  before VLESS Encryption) or when `ServeHTTP` returns, whichever is first; the token is not (a stream that
+  authenticates has done its handshake, and every user and leaked link has a UUID).
+
+  Settings of `xhttpSettings`, for the server: `serverPreAuthStreams`, `serverPreAuthRate`, `serverPreAuthBurst`; left
+  out, the default, raycontrol's starting numbers (`xhttp-a-v1` §9); `0` turns the limit off (the bucket, for either of
+  its two); negative refused. In the protobuf (fields 32 to 34) `0` is the default and a negative number off. **Behind a
+  proxy that does not speak PROXY** (an HTTP reverse proxy, a CDN: form B later), every client has the proxy's address
+  and shares its connections, so the bucket and the limit of a connection count all of them together: turn them off or
+  scale them there. Form A is behind raycontrol's front, which gives PROXY v2 over a unix socket.
+
+  Hooks: in `hub.go`, the `buckets` field of `requestHandler` (made in `ListenXH`), `ConnContext` of the server, the
+  check at the top of the branch that gives a stream to the inbound (for a request without a session) and
+  `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in `config.proto` (`config.pb.go` generated),
+  the three fields; in `infra/conf/transport_method.go`, their JSON; in `proxy/vless/inbound/inbound.go`, `Process`, the
+  call once the user is found. Not for other uses of XHTTP: an inbound other than VLESS never says `Authenticated`, so
+  over XHTTP its streams of `stream-one` count for their life (128 at once on a connection by default, where Go's h2
+  takes 250), and every new one takes a token; a stream-down GET of the other modes is not limited.
 - **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead of
   a panic at each session the server makes (the session's channel is made with that length).
 
@@ -329,8 +342,12 @@ no handshake.
 - `splithttp/preauth_test.go`: over h2c, 133 silent streams on one connection, 128 taken and 5 answered `429` with the
   padding; another connection has its own 128; `Authenticated` (twice is once) and a stream that ends give the place
   back. On a clock of the test's, a source's bucket: 1000 taken then `429`, by address not port, IPv4 mapped or not,
-  IPv6 by /64, `X-Forwarded-For` ignored even when trusted, 50 more a second, full after an hour; the two generations
-  and their bound. Without the check, all are taken.
+  IPv6 by /64, `X-Forwarded-For` ignored even when trusted, 50 more a second, full after an hour; no bucket for `@`,
+  empty, `0.0.0.0:0`, `[::]:0`; the two generations, their bound, a source forgotten (that check fails without the
+  turns). Without the check, all are taken. The settings: smaller numbers, each turned off, the generation of a slow
+  bucket. Over a unix socket with PROXY v2, two sources have their own buckets and two connections of one source share
+  one; without PROXY, no bucket. With a raw framer, the `429`: HEADERS that end the stream, then `RST_STREAM`
+  `NO_ERROR`. `infra/conf/xhttp_fork_test.go`: the three settings, left out, set, `0`, in `extra`, negative.
 - `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
   in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a

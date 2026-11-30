@@ -3,18 +3,28 @@ package splithttp
 // fork: the streams a client may open before VLESS reads their UUID (FORK.md, 8).
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	gonet "net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pires/go-proxyproto"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // openStreams opens n streams of stream-one on cc at once and returns their
@@ -83,7 +93,6 @@ func TestPreAuthBucket(t *testing.T) {
 	config := &Config{Path: "/sh", Mode: "stream-one"}
 	h := newTestHandler(config, func(c stat.Connection) { c.Close() })
 	now := time.Unix(1_000_000, 0)
-	h.buckets = newSourceBuckets()
 	h.buckets.now = func() time.Time { return now }
 	// X-Forwarded-For is no source, even when trusted.
 	h.socketSettings = &internet.SocketConfig{TrustedXForwardedFor: []string{"X-Forwarded-For"}}
@@ -139,14 +148,16 @@ func TestPreAuthBucket(t *testing.T) {
 		t.Fatal("another /64: ", got)
 	}
 
-	// An address that is not one (a unix socket) has no bucket.
-	if got := streams("@", preAuthBurst+10); got != preAuthBurst+10 {
-		t.Fatal("no address: ", got, " taken")
+	// An address that is not one (a unix socket without PROXY) has no bucket.
+	for _, addr := range []string{"@", "", "0.0.0.0:0", "[::]:0"} {
+		if got := streams(addr, preAuthBurst+10); got != preAuthBurst+10 {
+			t.Fatal("no address (", addr, "): ", got, " taken")
+		}
 	}
 }
 
 func TestPreAuthBucketGenerations(t *testing.T) {
-	b := newSourceBuckets()
+	b := newSourceBuckets(&Config{})
 	now := time.Unix(1_000_000, 0)
 	b.now = func() time.Time { return now }
 	for range preAuthBurst {
@@ -176,14 +187,251 @@ func TestPreAuthBucketGenerations(t *testing.T) {
 		t.Fatal("a generation later: ", len(b.cur), " sources")
 	}
 
-	// A full generation turns: the table holds two at most.
+	// A full generation turns: the table holds two at most, and forgets.
 	for i := range 3 * preAuthSources {
 		b.take(source(i))
 	}
 	if n := len(b.cur) + len(b.old); n > 2*preAuthSources {
 		t.Fatal(n, " sources held")
 	}
-	if _, ok := b.cur[[16]byte{10: 0xff, 11: 0xff, 12: 192, 15: 1}]; ok {
+	key, _ := sourceKey("192.0.2.1:1")
+	_, inCur := b.cur[key]
+	_, inOld := b.old[key]
+	if inCur || inOld {
 		t.Fatal("192.0.2.1 held after two full generations")
+	}
+}
+
+func TestPreAuthSettings(t *testing.T) {
+	stream := func(h *requestHandler, config *Config) int {
+		req := newTestRequest(context.Background(), config, "POST", "", "", strings.NewReader("x"))
+		req.RemoteAddr = "192.0.2.1:1000"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	// Smaller numbers.
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthRate: 1, ServerPreAuthBurst: 3}
+	h := newTestHandler(config, func(c stat.Connection) { c.Close() })
+	now := time.Unix(1_000_000, 0)
+	h.buckets.now = func() time.Time { return now }
+	for i := range 4 {
+		if got, want := stream(h, config), map[bool]int{true: 200, false: 429}[i < 3]; got != want {
+			t.Fatal("stream ", i, ": ", got)
+		}
+	}
+	now = now.Add(time.Second)
+	if got := stream(h, config); got != http.StatusOK {
+		t.Fatal("a second later: ", got)
+	}
+	if h.buckets.generation != time.Minute {
+		t.Fatal("generation ", h.buckets.generation)
+	}
+	// A generation no shorter than an empty bucket takes to fill.
+	if b := newSourceBuckets(&Config{ServerPreAuthRate: 1, ServerPreAuthBurst: 600}); b.generation != 10*time.Minute {
+		t.Fatal("generation ", b.generation)
+	}
+
+	// Turned off, negative in the protobuf (0 in JSON).
+	for _, config := range []*Config{
+		{Path: "/sh", Mode: "stream-one", ServerPreAuthRate: -1},
+		{Path: "/sh", Mode: "stream-one", ServerPreAuthBurst: -1},
+	} {
+		h := newTestHandler(config, func(c stat.Connection) { c.Close() })
+		if h.buckets != nil {
+			t.Fatal("a bucket without its numbers")
+		}
+		for range preAuthBurst + 10 {
+			if got := stream(h, config); got != http.StatusOK {
+				t.Fatal("without a bucket: ", got)
+			}
+		}
+	}
+
+	// The limit of a connection: 2, or none.
+	for _, c := range []struct{ setting, want int32 }{{0, preAuthStreamsPerConn}, {2, 2}, {-1, 0}} {
+		if got := (&Config{ServerPreAuthStreams: c.setting}).GetNormalizedServerPreAuthStreams(); got != c.want {
+			t.Error("serverPreAuthStreams ", c.setting, ": ", got)
+		}
+	}
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthStreams: 2}
+	conns, dial := listenH2C(t, config)
+	cc := dial()
+	if got := openStreams(t, cc, config, 3); got[http.StatusOK] != 2 || got[http.StatusTooManyRequests] != 1 {
+		t.Fatal("serverPreAuthStreams 2: ", got)
+	}
+	receive(t, conns)
+	receive(t, conns)
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthStreams: -1}
+	conns, dial = listenH2C(t, config)
+	cc = dial()
+	if got := openStreams(t, cc, config, preAuthStreamsPerConn+5); got[http.StatusOK] != preAuthStreamsPerConn+5 {
+		t.Fatal("no serverPreAuthStreams: ", got)
+	}
+}
+
+// TestPreAuthPROXY: behind a front that speaks PROXY v2 over a unix socket,
+// as raycontrol's, the bucket is the source's that PROXY names; without PROXY
+// a unix socket has no source, and no bucket.
+func TestPreAuthPROXY(t *testing.T) {
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthRate: 1, ServerPreAuthBurst: 2}
+	for _, withPROXY := range []bool{true, false} {
+		dir, err := os.MkdirTemp("", "xs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		path := filepath.Join(dir, "xhttp.sock")
+		remotes := make(chan string, 16)
+		ln, err := ListenXH(context.Background(), net.DomainAddress(path), 0, &internet.MemoryStreamConfig{
+			ProtocolName:     "splithttp",
+			ProtocolSettings: config,
+			SocketSettings:   &internet.SocketConfig{AcceptProxyProtocol: withPROXY},
+		}, func(c stat.Connection) {
+			remotes <- c.RemoteAddr().String()
+			c.Close()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+
+		dial := func(source string) *http2.ClientConn {
+			raw, err := gonet.Dial("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { raw.Close() })
+			if withPROXY {
+				src, _ := gonet.ResolveTCPAddr("tcp", source)
+				dst, _ := gonet.ResolveTCPAddr("tcp", "198.51.100.1:443")
+				if _, err := proxyproto.HeaderProxyFromAddrs(2, src, dst).WriteTo(raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cc, err := (&http2.Transport{AllowHTTP: true}).NewClientConn(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return cc
+		}
+		statuses := func(cc *http2.ClientConn, n int) []int {
+			var got []int
+			for range n {
+				resp, _ := roundTrip(t, cc, config)
+				got = append(got, resp.StatusCode)
+			}
+			return got
+		}
+
+		if withPROXY {
+			if got := statuses(dial("192.0.2.1:1000"), 3); got[0] != 200 || got[1] != 200 || got[2] != 429 {
+				t.Fatal("from 192.0.2.1: ", got)
+			}
+			if r := <-remotes; r != "192.0.2.1:1000" {
+				t.Fatal("the inbound sees ", r)
+			}
+			// Another connection of that source shares its bucket; another source has its own.
+			if got := statuses(dial("192.0.2.1:2000"), 1); got[0] != 429 {
+				t.Fatal("192.0.2.1 again: ", got)
+			}
+			if got := statuses(dial("192.0.2.2:1000"), 2); got[0] != 200 || got[1] != 200 {
+				t.Fatal("from 192.0.2.2: ", got)
+			}
+		} else {
+			cc := dial("")
+			for i, s := range statuses(cc, 5) {
+				if s != 200 {
+					t.Fatal("without PROXY, stream ", i, ": ", s)
+				}
+			}
+			t.Log("without PROXY the inbound sees ", strconv.Quote(<-remotes), "; no bucket")
+		}
+	}
+}
+
+// TestPreAuth429Stream: a 429 is HEADERS that end the response, then a reset
+// of the stream with NO_ERROR, as Go's h2 ends a response whose request is
+// still open (RFC 9113 §8.1): neither REFUSED_STREAM nor INTERNAL_ERROR.
+func TestPreAuth429Stream(t *testing.T) {
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthStreams: 1}
+	port := tcp.PickPort()
+	ln, err := ListenXH(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: config,
+	}, func(c stat.Connection) {}) // silent: it holds its place
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	raw, err := gonet.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(raw, http2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(raw, raw)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	headers := func(id uint32) {
+		req := newTestRequest(context.Background(), config, "POST", "", "", strings.NewReader("x"))
+		var b bytes.Buffer
+		enc := hpack.NewEncoder(&b)
+		for _, f := range [][2]string{{":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", req.URL.Path}} {
+			enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]})
+		}
+		for k, vs := range req.Header {
+			for _, v := range vs {
+				enc.WriteField(hpack.HeaderField{Name: strings.ToLower(k), Value: v})
+			}
+		}
+		if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: b.Bytes(), EndHeaders: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	headers(1) // taken, and held
+	headers(3) // past the limit
+	dec := hpack.NewDecoder(4096, nil)
+	var status string
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal("status ", status, ": ", err)
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				fr.WriteSettingsAck()
+			}
+		case *http2.HeadersFrame:
+			fields, err := dec.DecodeFull(f.HeaderBlockFragment())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.StreamID != 3 {
+				continue
+			}
+			for _, h := range fields {
+				if h.Name == ":status" {
+					status = h.Value
+				}
+			}
+			if status != "429" || !f.StreamEnded() {
+				t.Fatal("stream 3: status ", status, ", ended ", f.StreamEnded())
+			}
+		case *http2.RSTStreamFrame:
+			if f.StreamID != 3 {
+				t.Fatal("reset of stream ", f.StreamID)
+			}
+			if status != "429" || f.ErrCode != http2.ErrCodeNo {
+				t.Fatal("stream 3 reset with ", f.ErrCode, " after status ", status)
+			}
+			return
+		}
 	}
 }

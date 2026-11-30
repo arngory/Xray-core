@@ -291,7 +291,10 @@ type SplitHTTPConfig struct {
 	ScMaxBufferedPosts   int64             `json:"scMaxBufferedPosts"`
 	ScStreamUpServerSecs Int32Range        `json:"scStreamUpServerSecs"`
 	ServerMaxHeaderBytes int32             `json:"serverMaxHeaderBytes"`
-	ServerIdleTimeout    int32             `json:"serverIdleTimeout"` // fork (FORK.md, 8)
+	ServerIdleTimeout    int32             `json:"serverIdleTimeout"`    // fork (FORK.md, 8)
+	ServerPreAuthStreams *int32            `json:"serverPreAuthStreams"` // fork (FORK.md, 8)
+	ServerPreAuthRate    *int32            `json:"serverPreAuthRate"`    // fork
+	ServerPreAuthBurst   *int32            `json:"serverPreAuthBurst"`   // fork
 	Xmux                 XmuxConfig        `json:"xmux"`
 	DownloadSettings     *StreamConfig     `json:"downloadSettings"`
 	H2Params             json.RawMessage   `json:"h2Params"`
@@ -461,6 +464,32 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 		return nil, errors.New("invalid negative value of serverIdleTimeout")
 	}
 
+	// fork: the limits of streams before their UUID: left out, the default (0 in the protobuf); 0, none (negative)
+	// (FORK.md, 8).
+	preAuth := func(name string, v *int32) (int32, error) {
+		switch {
+		case v == nil:
+			return 0, nil
+		case *v < 0:
+			return 0, errors.New("invalid negative value of " + name)
+		case *v == 0:
+			return -1, nil
+		}
+		return *v, nil
+	}
+	serverPreAuthStreams, err := preAuth("serverPreAuthStreams", c.ServerPreAuthStreams)
+	if err != nil {
+		return nil, err
+	}
+	serverPreAuthRate, err := preAuth("serverPreAuthRate", c.ServerPreAuthRate)
+	if err != nil {
+		return nil, err
+	}
+	serverPreAuthBurst, err := preAuth("serverPreAuthBurst", c.ServerPreAuthBurst)
+	if err != nil {
+		return nil, err
+	}
+
 	// fork: the channel of each session would be made with this length, and panic (FORK.md, 8).
 	if c.ScMaxBufferedPosts < 0 {
 		return nil, errors.New("invalid negative value of scMaxBufferedPosts")
@@ -505,6 +534,9 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 		ScStreamUpServerSecs: newRangeConfig(c.ScStreamUpServerSecs),
 		ServerMaxHeaderBytes: c.ServerMaxHeaderBytes,
 		ServerIdleTimeout:    c.ServerIdleTimeout,
+		ServerPreAuthStreams: serverPreAuthStreams,
+		ServerPreAuthRate:    serverPreAuthRate,
+		ServerPreAuthBurst:   serverPreAuthBurst,
 		SessionIDTable:       c.SessionIDTable,
 		SessionIDLength:      newRangeConfig(c.SessionIDLength),
 		H2Params:             c.H2Params,
