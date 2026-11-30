@@ -264,11 +264,19 @@ the client no handshake.
   Hooks: in `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP`
   sets the field for a request without a session. A stream of another mode reads its session's queue, which no
   deadline wakes: its deadlines do nothing, as before.
+- **`serverIdleTimeout`: a connection without streams is closed.** The server's `http.Server` had no `IdleTimeout`
+  and `HTTP2Config` (`h2Params`) has none, so a connection of h2 that had no stream stayed open until the client
+  closed it. New setting `serverIdleTimeout` of `xhttpSettings` (seconds; `0`, the default, for none, as upstream;
+  negative refused): the `IdleTimeout` of the server's `http.Server`, for h2 and HTTP/1.1, not h3 (QUIC has its own,
+  `quicParams`). Hooks: `serverIdleTimeout = 31` in `transport/internet/splithttp/config.proto` (`config.pb.go`
+  generated, `go run ./infra/vprotogen/main.go -pwd .`); the field, its check and its copy in
+  `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. raycontrol sets 300, as the
+  `ConnIdleTimeout` of Xray's client.
 
 ### Tests
 
-`go test -race ./transport/internet/splithttp/ -run StreamOne`, `go test -race ./proxy/vless/inbound/ -run
-TestEncryptionHandshakeDeadline`
+`go test -race ./transport/internet/splithttp/ -run 'StreamOne|ServerIdle'`, `go test -race ./proxy/vless/inbound/ -run
+TestEncryptionHandshakeDeadline`, `go test ./infra/conf/ -run TestXHTTP`
 
 - `streamone_test.go`: POST and GET with a session id, with a seq and without: `400`, no session, no goroutine, nothing
   given to the inbound; a request of `stream-one` is taken. It fails without the hook.
@@ -277,6 +285,9 @@ TestEncryptionHandshakeDeadline`
 - `proxy/vless/inbound/deadline_test.go`: §5's test over XHTTP in `stream-one` over REALITY too
   (`xhttp_test.go`): a client past REALITY that opens a stream and sends nothing is dropped at the deadline, its
   stream closed. It hangs without the hooks.
+- `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a
+  second; without it, it is open after three. `infra/conf/xhttp_fork_test.go`: the setting, in `extra` too, and a
+  negative one refused.
 
 Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
 TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this section's changes.

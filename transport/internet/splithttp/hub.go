@@ -586,6 +586,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 			MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
 			Protocols:         protocols,
 			HTTP2:             http2Config,
+			IdleTimeout:       time.Duration(l.config.ServerIdleTimeout) * time.Second, // fork (FORK.md, 8)
 		}
 		go func() {
 			if err := l.server.Serve(l.listener); err != nil {

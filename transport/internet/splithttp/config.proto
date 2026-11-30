@@ -53,4 +53,7 @@ message Config {
   string sessionIDTable = 28;
   RangeConfig sessionIDLength = 29;
   bytes h2Params = 30;
+  // fork: seconds a connection of h1 or h2 may stay without a request before the server closes it; 0 for none
+  // (FORK.md, 8).
+  int32 serverIdleTimeout = 31;
 }
