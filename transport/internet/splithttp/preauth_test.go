@@ -496,8 +496,10 @@ func TestPreAuthExempt(t *testing.T) {
 	}
 
 	// Smaller numbers: by address, IPv4 mapped or not, IPv6 by /64; its rate.
-	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt,
-		ServerPreAuthRate: 1, ServerPreAuthBurst: 2, ServerPreAuthExemptRate: 3, ServerPreAuthExemptBurst: 5}
+	config = &Config{
+		Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt,
+		ServerPreAuthRate: 1, ServerPreAuthBurst: 2, ServerPreAuthExemptRate: 3, ServerPreAuthExemptBurst: 5,
+	}
 	stream, now := newHandler(config)
 	for _, c := range []struct {
 		addr string
