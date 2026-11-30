@@ -461,6 +461,11 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 		return nil, errors.New("invalid negative value of serverIdleTimeout")
 	}
 
+	// fork: the channel of each session would be made with this length, and panic (FORK.md, 8).
+	if c.ScMaxBufferedPosts < 0 {
+		return nil, errors.New("invalid negative value of scMaxBufferedPosts")
+	}
+
 	if c.Xmux.MaxConnections.To > 0 && c.Xmux.MaxConcurrency.To > 0 {
 		return nil, errors.New("maxConnections cannot be specified together with maxConcurrency")
 	}

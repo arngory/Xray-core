@@ -272,6 +272,8 @@ the client no handshake.
   generated, `go run ./infra/vprotogen/main.go -pwd .`); the field, its check and its copy in
   `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. raycontrol sets 300, as the
   `ConnIdleTimeout` of Xray's client.
+- **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead
+  of a panic at each session the server makes (the session's channel is made with that length).
 
 ### Tests
 
@@ -287,7 +289,7 @@ TestEncryptionHandshakeDeadline`, `go test ./infra/conf/ -run TestXHTTP`
   stream closed. It hangs without the hooks.
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a
   second; without it, it is open after three. `infra/conf/xhttp_fork_test.go`: the setting, in `extra` too, and a
-  negative one refused.
+  negative one refused; a negative `scMaxBufferedPosts` refused, in `extra` too (taken without the check).
 
 Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
 TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this section's changes.

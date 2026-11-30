@@ -4,6 +4,7 @@ package conf_test
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,5 +40,19 @@ func TestXHTTPServerIdleTimeout(t *testing.T) {
 	}
 	if _, err := buildXHTTP(t, `{"serverIdleTimeout": -1}`); err == nil || !strings.Contains(err.Error(), "serverIdleTimeout") {
 		t.Error("negative: ", err)
+	}
+}
+
+func TestXHTTPScMaxBufferedPosts(t *testing.T) {
+	for _, s := range []string{`{"scMaxBufferedPosts": -1}`, `{"extra": {"scMaxBufferedPosts": -1}}`} {
+		if _, err := buildXHTTP(t, s); err == nil || !strings.Contains(err.Error(), "scMaxBufferedPosts") {
+			t.Error(s, ": ", err)
+		}
+	}
+	for _, n := range []int64{0, 1} {
+		c, err := buildXHTTP(t, `{"scMaxBufferedPosts": `+strconv.FormatInt(n, 10)+`}`)
+		if err != nil || c.ScMaxBufferedPosts != n {
+			t.Error(n, ": ", err)
+		}
 	}
 }
