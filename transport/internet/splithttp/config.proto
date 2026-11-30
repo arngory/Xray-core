@@ -61,4 +61,7 @@ message Config {
   int32 serverPreAuthStreams = 32;
   int32 serverPreAuthRate = 33;
   int32 serverPreAuthBurst = 34;
+  // fork: sources in these prefixes (CIDR) have no bucket: relays, whose clients all have the relay's address
+  // (FORK.md, 8).
+  repeated string serverPreAuthExempt = 35;
 }

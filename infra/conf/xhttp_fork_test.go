@@ -85,3 +85,22 @@ func TestXHTTPServerPreAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestXHTTPServerPreAuthExempt(t *testing.T) {
+	c, err := buildXHTTP(t, `{"serverPreAuthExempt": ["192.0.2.7/24", "198.51.100.1", "2001:db8::/32", "::ffff:203.0.113.0/120"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"192.0.2.0/24", "198.51.100.1/32", "2001:db8::/32", "203.0.113.0/24"}
+	if strings.Join(c.ServerPreAuthExempt, " ") != strings.Join(want, " ") {
+		t.Error("serverPreAuthExempt: ", c.ServerPreAuthExempt)
+	}
+	if c, err := buildXHTTP(t, `{"extra": {"serverPreAuthExempt": ["192.0.2.0/24"]}}`); err != nil || len(c.ServerPreAuthExempt) != 1 {
+		t.Error("in extra: ", c, err)
+	}
+	for _, bad := range []string{`"relay.example"`, `"192.0.2.0/33"`, `""`, `"::ffff:0.0.0.0/64"`} {
+		if _, err := buildXHTTP(t, `{"serverPreAuthExempt": [`+bad+`]}`); err == nil || !strings.Contains(err.Error(), "serverPreAuthExempt") {
+			t.Error(bad, ": ", err)
+		}
+	}
+}

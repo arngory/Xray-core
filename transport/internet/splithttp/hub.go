@@ -497,8 +497,12 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		sessionMu:      &sync.Mutex{},
 		sessions:       sync.Map{},
 		socketSettings: streamSettings.SocketSettings,
-		buckets:        newSourceBuckets(l.config),
 	}
+	buckets, bucketsErr := newSourceBuckets(l.config) // fork (FORK.md, 8)
+	if bucketsErr != nil {
+		return nil, bucketsErr
+	}
+	handler.buckets = buckets
 	tlsConfig := getTLSConfig(streamSettings)
 	l.isH3 = len(tlsConfig.NextProtos) == 1 && tlsConfig.NextProtos[0] == "h3"
 

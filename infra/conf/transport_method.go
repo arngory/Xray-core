@@ -295,6 +295,7 @@ type SplitHTTPConfig struct {
 	ServerPreAuthStreams *int32            `json:"serverPreAuthStreams"` // fork (FORK.md, 8)
 	ServerPreAuthRate    *int32            `json:"serverPreAuthRate"`    // fork
 	ServerPreAuthBurst   *int32            `json:"serverPreAuthBurst"`   // fork
+	ServerPreAuthExempt  []string          `json:"serverPreAuthExempt"`  // fork
 	Xmux                 XmuxConfig        `json:"xmux"`
 	DownloadSettings     *StreamConfig     `json:"downloadSettings"`
 	H2Params             json.RawMessage   `json:"h2Params"`
@@ -489,6 +490,16 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	var serverPreAuthExempt []string
+	if len(c.ServerPreAuthExempt) > 0 {
+		prefixes, err := splithttp.ParsePreAuthExempt(c.ServerPreAuthExempt)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range prefixes {
+			serverPreAuthExempt = append(serverPreAuthExempt, p.String())
+		}
+	}
 
 	// fork: the channel of each session would be made with this length, and panic (FORK.md, 8).
 	if c.ScMaxBufferedPosts < 0 {
@@ -537,6 +548,7 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 		ServerPreAuthStreams: serverPreAuthStreams,
 		ServerPreAuthRate:    serverPreAuthRate,
 		ServerPreAuthBurst:   serverPreAuthBurst,
+		ServerPreAuthExempt:  serverPreAuthExempt,
 		SessionIDTable:       c.SessionIDTable,
 		SessionIDLength:      newRangeConfig(c.SessionIDLength),
 		H2Params:             c.H2Params,

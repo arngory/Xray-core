@@ -6,6 +6,7 @@ package splithttp
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -72,6 +73,7 @@ type sourceBucket struct {
 type sourceBuckets struct {
 	rate, burst float64
 	generation  time.Duration
+	exempt      []netip.Prefix
 	mu          sync.Mutex
 	now         func() time.Time
 	turned      time.Time
@@ -79,40 +81,88 @@ type sourceBuckets struct {
 }
 
 // newSourceBuckets returns the buckets of config, nil if it has none.
-func newSourceBuckets(config *Config) *sourceBuckets {
+func newSourceBuckets(config *Config) (*sourceBuckets, error) {
 	rate, burst := config.GetNormalizedServerPreAuthRate(), config.GetNormalizedServerPreAuthBurst()
 	if rate == 0 || burst == 0 {
-		return nil
+		return nil, nil
+	}
+	exempt, err := ParsePreAuthExempt(config.ServerPreAuthExempt)
+	if err != nil {
+		return nil, err
 	}
 	return &sourceBuckets{
 		rate:       float64(rate),
 		burst:      float64(burst),
 		generation: max(preAuthGeneration, time.Duration(burst)*time.Second/time.Duration(rate)),
+		exempt:     exempt,
 		now:        time.Now,
-	}
+	}, nil
 }
 
-// sourceKey is the source of remoteAddr ("ip:port"): its IPv4 address or its IPv6 /64. A unix socket's is none:
-// "@", empty, or 0.0.0.0:0 (internet.UnixConnWrapper's).
-func sourceKey(remoteAddr string) ([16]byte, bool) {
+// ParsePreAuthExempt parses serverPreAuthExempt: prefixes (CIDR) or addresses, an IPv4 one mapped to IPv6 as IPv4.
+func ParsePreAuthExempt(list []string) ([]netip.Prefix, error) {
+	prefixes := make([]netip.Prefix, 0, len(list))
+	for _, s := range list {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			addr, err2 := netip.ParseAddr(s)
+			if err2 != nil {
+				return nil, fmt.Errorf("serverPreAuthExempt: %q is neither a prefix nor an address", s)
+			}
+			p = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		if a := p.Addr(); a.Is4In6() {
+			if p.Bits() < 96 {
+				return nil, fmt.Errorf("serverPreAuthExempt: %q is wider than IPv4 mapped to IPv6", s)
+			}
+			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	return prefixes, nil
+}
+
+// sourceAddr is the address of remoteAddr ("ip:port"), IPv4 unmapped. A unix socket's is none: "@", empty, or
+// 0.0.0.0:0 (internet.UnixConnWrapper's).
+func sourceAddr(remoteAddr string) (netip.Addr, bool) {
 	ap, err := netip.ParseAddrPort(remoteAddr)
 	if err != nil || ap.Addr().IsUnspecified() {
-		return [16]byte{}, false
+		return netip.Addr{}, false
 	}
-	addr := ap.Addr().Unmap()
+	return ap.Addr().Unmap(), true
+}
+
+// sourceKeyOf is the source of addr: an IPv4 address, or an IPv6 /64.
+func sourceKeyOf(addr netip.Addr) [16]byte {
 	if addr.Is6() {
 		addr = netip.PrefixFrom(addr, 64).Masked().Addr()
 	}
-	return addr.As16(), true
+	return addr.As16()
+}
+
+// sourceKey is the source of remoteAddr, if it has one.
+func sourceKey(remoteAddr string) ([16]byte, bool) {
+	addr, ok := sourceAddr(remoteAddr)
+	if !ok {
+		return [16]byte{}, false
+	}
+	return sourceKeyOf(addr), true
 }
 
 // take takes a token of the source of remoteAddr. A request without a source (a unix socket without PROXY) has no
-// bucket: one bucket for all such requests would throttle every client behind them together.
+// bucket: one bucket for all such requests would throttle every client behind them together. Nor has one from an
+// exempt prefix: a relay's clients all have its address.
 func (b *sourceBuckets) take(remoteAddr string) bool {
-	key, ok := sourceKey(remoteAddr)
+	addr, ok := sourceAddr(remoteAddr)
 	if !ok {
 		return true
 	}
+	for _, p := range b.exempt {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	key := sourceKeyOf(addr)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()

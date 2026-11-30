@@ -157,7 +157,7 @@ func TestPreAuthBucket(t *testing.T) {
 }
 
 func TestPreAuthBucketGenerations(t *testing.T) {
-	b := newSourceBuckets(&Config{})
+	b, _ := newSourceBuckets(&Config{})
 	now := time.Unix(1_000_000, 0)
 	b.now = func() time.Time { return now }
 	for range preAuthBurst {
@@ -229,7 +229,7 @@ func TestPreAuthSettings(t *testing.T) {
 		t.Fatal("generation ", h.buckets.generation)
 	}
 	// A generation no shorter than an empty bucket takes to fill.
-	if b := newSourceBuckets(&Config{ServerPreAuthRate: 1, ServerPreAuthBurst: 600}); b.generation != 10*time.Minute {
+	if b, _ := newSourceBuckets(&Config{ServerPreAuthRate: 1, ServerPreAuthBurst: 600}); b.generation != 10*time.Minute {
 		t.Fatal("generation ", b.generation)
 	}
 
@@ -434,4 +434,45 @@ func TestPreAuth429Stream(t *testing.T) {
 			return
 		}
 	}
+}
+
+// TestPreAuthExempt: a source in serverPreAuthExempt (a relay, whose clients
+// all have its address) has no bucket, and keeps the limit of a connection.
+func TestPreAuthExempt(t *testing.T) {
+	if _, err := newSourceBuckets(&Config{ServerPreAuthExempt: []string{"relay.example"}}); err == nil {
+		t.Fatal("a name taken for a prefix")
+	}
+
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthBurst: 2, ServerPreAuthRate: 1,
+		ServerPreAuthExempt: []string{"192.0.2.0/24", "2001:db8::/32", "::ffff:203.0.113.0/120"}}
+	h := newTestHandler(config, func(c stat.Connection) { c.Close() })
+	stream := func(remoteAddr string) int {
+		req := newTestRequest(context.Background(), config, "POST", "", "", strings.NewReader("x"))
+		req.RemoteAddr = remoteAddr
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+	for _, addr := range []string{"192.0.2.1:1000", "[::ffff:192.0.2.200]:1000", "[2001:db8:1:2::3]:1000", "203.0.113.9:1000"} {
+		for i := range 10 {
+			if got := stream(addr); got != http.StatusOK {
+				t.Fatal(addr, ", stream ", i, ": ", got)
+			}
+		}
+	}
+	for _, addr := range []string{"192.0.3.1:1000", "[2001:db9::1]:1000"} {
+		got := []int{stream(addr), stream(addr), stream(addr)}
+		if got[0] != 200 || got[1] != 200 || got[2] != 429 {
+			t.Fatal(addr, " outside: ", got)
+		}
+	}
+
+	// The limit of a connection still holds for an exempt source.
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthStreams: 2, ServerPreAuthExempt: []string{"127.0.0.1/32"}}
+	conns, dial := listenH2C(t, config)
+	if got := openStreams(t, dial(), config, 3); got[http.StatusOK] != 2 || got[http.StatusTooManyRequests] != 1 {
+		t.Fatal("exempt, on one connection: ", got)
+	}
+	receive(t, conns)
+	receive(t, conns)
 }

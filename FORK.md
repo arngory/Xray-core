@@ -273,8 +273,8 @@ no handshake.
   `ServeHTTP` returns (a `ResponseWriter` is not to be used after; h2's would panic), and fail after. Hooks: in
   `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP` sets the field
   for a request without a session. A stream of another mode reads its session's queue, which no deadline wakes: its
-  deadlines do nothing, as before. §5's deadline is the write's too: a stream whose client never opens h2's window
-  is reset when it passes.
+  deadlines do nothing, as before. §5's deadline is the write's too: a stream whose client never opens h2's window is
+  reset when it passes.
 - **`serverIdleTimeout`: a connection without streams is closed.** The server's `http.Server` had no `IdleTimeout` and
   `HTTP2Config` (`h2Params`) has none, so a connection of h2 that had no stream stayed open until the client closed it.
   New setting `serverIdleTimeout` of `xhttpSettings` (seconds; `0`, the default, for none, as upstream; negative
@@ -320,13 +320,20 @@ no handshake.
   and shares its connections, so the bucket and the limit of a connection count all of them together: turn them off or
   scale them there. Form A is behind raycontrol's front, which gives PROXY v2 over a unix socket.
 
+  `serverPreAuthExempt`: prefixes (CIDR) or addresses whose sources have no bucket; the limit of a connection still
+  holds for them. On a raycontrol exit a relay masquerades its clients (raycontrol `relay-v1` §2), so all of them have
+  the relay's address, which `conn-limit-v1` exempts from its limits of an address on purpose; raycontrol renders its
+  relays' addresses here. Checked when the config is built (`splithttp.ParsePreAuthExempt`, also when the listener
+  starts): a name or a bad prefix is refused; an IPv4 prefix mapped to IPv6 is taken as IPv4. Field 35 of the protobuf.
+
   Hooks: in `hub.go`, the `buckets` field of `requestHandler` (made in `ListenXH`), `ConnContext` of the server, the
   check at the top of the branch that gives a stream to the inbound (for a request without a session) and
   `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in `config.proto` (`config.pb.go` generated),
-  the three fields; in `infra/conf/transport_method.go`, their JSON; in `proxy/vless/inbound/inbound.go`, `Process`, the
-  call once the user is found. Not for other uses of XHTTP: an inbound other than VLESS never says `Authenticated`, so
-  over XHTTP its streams of `stream-one` count for their life (128 at once on a connection by default, where Go's h2
-  takes 250), and every new one takes a token; a stream-down GET of the other modes is not limited.
+  the four fields; in `infra/conf/transport_method.go`, their JSON and checks; in `proxy/vless/inbound/inbound.go`,
+  `Process`, the call once the user is found. Not for other uses of XHTTP: an inbound other than VLESS never says
+  `Authenticated`, so over XHTTP its streams of `stream-one` count for their life (128 at once on a connection by
+  default, where Go's h2 takes 250), and every new one takes a token; a stream-down GET of the other modes is not
+  limited.
 - **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead of
   a panic at each session the server makes (the session's channel is made with that length).
 
@@ -359,6 +366,9 @@ no handshake.
   bucket. Over a unix socket with PROXY v2, two sources have their own buckets and two connections of one source share
   one; without PROXY, no bucket. With a raw framer, the `429`: HEADERS that end the stream, then `RST_STREAM`
   `NO_ERROR`. `infra/conf/xhttp_fork_test.go`: the three settings, left out, set, `0`, in `extra`, negative.
+  `TestPreAuthExempt`: sources in `serverPreAuthExempt`, IPv4, mapped, IPv6, have no bucket (with the exemption off, the
+  third stream of one is refused) and keep the limit of a connection; others have theirs; a name is refused. In
+  `infra/conf`: the list normalized, in `extra` too, and bad entries refused.
 - `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
   in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a

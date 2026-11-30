@@ -19,13 +19,17 @@ import (
 // newTestHandler is the request handler ListenXH makes for config, its
 // connections given to addConn.
 func newTestHandler(config *Config, addConn func(stat.Connection)) *requestHandler {
+	buckets, err := newSourceBuckets(config)
+	if err != nil {
+		panic(err)
+	}
 	return &requestHandler{
 		config:    config,
 		host:      config.Host,
 		path:      config.GetNormalizedPath(),
 		ln:        &Listener{config: config, addConn: addConn},
 		sessionMu: &sync.Mutex{},
-		buckets:   newSourceBuckets(config),
+		buckets:   buckets,
 	}
 }
 
