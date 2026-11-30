@@ -68,4 +68,7 @@ message Config {
   // theirs), negative for none (FORK.md, 8).
   int32 serverPreAuthExemptRate = 36;
   int32 serverPreAuthExemptBurst = 37;
+  // fork: the streams of stream-one before their UUID at once on the listener, from all its connections and
+  // sources; 0 for the default, negative for none (FORK.md, 8).
+  int32 serverPreAuthCeiling = 38;
 }

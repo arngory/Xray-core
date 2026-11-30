@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -44,6 +45,7 @@ type requestHandler struct {
 	localAddr      net.Addr
 	socketSettings *internet.SocketConfig
 	buckets        *preAuthBuckets // fork: of new streams before their UUID, by source (FORK.md, 8)
+	preAuthWaiting atomic.Int32    // fork: the listener's streams that wait for their UUID (FORK.md, 8)
 }
 
 type httpSession struct {
@@ -360,8 +362,8 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 		writer.WriteHeader(http.StatusOK)
 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
-		// fork: a stream of stream-one waits for its UUID within the limits of its connection and its source,
-		// or is answered 429 (FORK.md, 8).
+		// fork: a stream of stream-one waits for its UUID within the limits of its connection, its listener and
+		// its source, or is answered 429 (FORK.md, 8).
 		var authenticated func()
 		if sessionId == "" {
 			var ok bool

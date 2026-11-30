@@ -2,8 +2,8 @@ package splithttp
 
 // fork: the streams a client may open before VLESS reads their UUID (FORK.md, 8). The defaults are raycontrol's
 // starting numbers (xhttp-a-v1 §9), to be set by measurement; serverPreAuthStreams, serverPreAuthRate and
-// serverPreAuthBurst change them, and serverPreAuthExemptRate and serverPreAuthExemptBurst those of the sources in
-// serverPreAuthExempt.
+// serverPreAuthBurst change them, serverPreAuthExemptRate and serverPreAuthExemptBurst those of the sources in
+// serverPreAuthExempt, and serverPreAuthCeiling the listener's.
 
 import (
 	"context"
@@ -32,6 +32,10 @@ const (
 	// takes to fill if longer: a bucket that old is full again, so forgetting it changes nothing.
 	preAuthSources    = 65536
 	preAuthGeneration = time.Minute
+	// preAuthCeiling is how many streams of a listener may wait for their UUID at once, from all its connections
+	// and sources, whatever the limits of a connection and of a source let through: some 70 to 110 MiB, at the 34
+	// to 54 KiB a stream holds before its UUID (TestXHTTPPreAuthMemory in proxy/vless/inbound).
+	preAuthCeiling = 2048
 )
 
 // normalizedPreAuth is v of the config: 0 for def, negative for none (0).
@@ -57,6 +61,10 @@ func (c *Config) GetNormalizedServerPreAuthBurst() int32 {
 	return normalizedPreAuth(c.ServerPreAuthBurst, preAuthBurst)
 }
 
+func (c *Config) GetNormalizedServerPreAuthCeiling() int32 {
+	return normalizedPreAuth(c.ServerPreAuthCeiling, preAuthCeiling)
+}
+
 // exemptDefault is preAuthExemptFactor times the others' number v, which follows them: their bucket off, the
 // exempt one is off too.
 func exemptDefault(v int32) int32 {
@@ -76,6 +84,20 @@ type preAuthConnKey struct{}
 // preAuthConn counts the streams of a connection that wait for their UUID.
 type preAuthConn struct {
 	n atomic.Int32
+}
+
+// takeBelow adds one to n if it stays at most limit; past limit it does not, so a stream refused by it never
+// counts.
+func takeBelow(n *atomic.Int32, limit int32) bool {
+	for {
+		v := n.Load()
+		if v >= limit {
+			return false
+		}
+		if n.CompareAndSwap(v, v+1) {
+			return true
+		}
+	}
 }
 
 // preAuthConnContext is the ConnContext of the server: each connection its count.
@@ -240,29 +262,48 @@ func (b *sourceBuckets) takeAddr(addr netip.Addr) bool {
 }
 
 // admitPreAuth gives a new stream of request its place among the streams that wait for their UUID: one of its
-// connection's serverPreAuthStreams, and a token of its source's bucket, by request.RemoteAddr, the address of
-// the connection (PROXY's, when the listener takes it), never X-Forwarded-For. release gives the place back; it may
-// be called more than once, from any goroutine.
+// connection's serverPreAuthStreams, one of its listener's serverPreAuthCeiling, and a token of its source's bucket,
+// by request.RemoteAddr, the address of the connection (PROXY's, when the listener takes it), never
+// X-Forwarded-For. In that order: a check that refuses the stream gives back the places it took before; the token is
+// not given back, so it is taken last, only by a stream that will wait. release gives the places back; it may be
+// called more than once, from any goroutine, and gives them back once.
 func (h *requestHandler) admitPreAuth(request *http.Request) (release func(), ok bool) {
 	c, _ := request.Context().Value(preAuthConnKey{}).(*preAuthConn)
 	limit := h.config.GetNormalizedServerPreAuthStreams()
 	if limit == 0 {
 		c = nil
 	}
+	ceiling := h.config.GetNormalizedServerPreAuthCeiling()
+	var waiting *atomic.Int32
+	if ceiling != 0 {
+		waiting = &h.preAuthWaiting
+	}
 	if c != nil && c.n.Add(1) > limit {
 		c.n.Add(-1)
 		return nil, false
 	}
-	if !h.buckets.take(request.RemoteAddr) {
+	if waiting != nil && !takeBelow(waiting, ceiling) {
 		if c != nil {
 			c.n.Add(-1)
 		}
 		return nil, false
 	}
+	free := func() {
+		if c != nil {
+			c.n.Add(-1)
+		}
+		if waiting != nil {
+			waiting.Add(-1)
+		}
+	}
+	if !h.buckets.take(request.RemoteAddr) {
+		free()
+		return nil, false
+	}
 	var released atomic.Bool
 	return func() {
-		if c != nil && released.CompareAndSwap(false, true) {
-			c.n.Add(-1)
+		if released.CompareAndSwap(false, true) {
+			free()
 		}
 	}, true
 }
