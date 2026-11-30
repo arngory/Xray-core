@@ -3,7 +3,7 @@ package splithttp
 // fork: the streams a client may open before VLESS reads their UUID (FORK.md, 8). The defaults are raycontrol's
 // starting numbers (xhttp-a-v1 §9), to be set by measurement; serverPreAuthStreams, serverPreAuthRate and
 // serverPreAuthBurst change them, serverPreAuthExemptRate and serverPreAuthExemptBurst those of the sources in
-// serverPreAuthExempt, and serverPreAuthCeiling the listener's.
+// serverPreAuthExempt, and serverPreAuthCeiling the listener's, and with it the share of a source.
 
 import (
 	"context"
@@ -36,6 +36,10 @@ const (
 	// and sources, whatever the limits of a connection and of a source let through: some 70 to 110 MiB, at the 34
 	// to 54 KiB a stream holds before its UUID (TestXHTTPPreAuthMemory in proxy/vless/inbound).
 	preAuthCeiling = 2048
+	// preAuthShareDivisor and preAuthExemptShareDivisor: a source may hold at most the ceiling over these of the
+	// listener's streams that wait for their UUID, an exempt one (a relay) twice as many; at least one.
+	preAuthShareDivisor       = 4
+	preAuthExemptShareDivisor = 2
 )
 
 // normalizedPreAuth is v of the config: 0 for def, negative for none (0).
@@ -129,25 +133,85 @@ func newPreAuthBuckets(config *Config) (*preAuthBuckets, error) {
 	}, nil
 }
 
+// source is the address of remoteAddr, and whether it is in serverPreAuthExempt; ok is false without one (a unix
+// socket without PROXY).
+func (p *preAuthBuckets) source(remoteAddr string) (addr netip.Addr, exempt, ok bool) {
+	addr, ok = sourceAddr(remoteAddr)
+	if !ok {
+		return addr, false, false
+	}
+	for _, prefix := range p.exemptPrefixes {
+		if prefix.Contains(addr) {
+			return addr, true, true
+		}
+	}
+	return addr, false, true
+}
+
 // take takes a token of the bucket of the source of remoteAddr: the exempt ones' for a source in serverPreAuthExempt,
 // else the others'. A request without a source (a unix socket without PROXY) has no bucket: one bucket for all such
 // requests would throttle every client behind them together.
 func (p *preAuthBuckets) take(remoteAddr string) bool {
-	addr, ok := sourceAddr(remoteAddr)
+	addr, exempt, ok := p.source(remoteAddr)
 	if !ok {
 		return true
 	}
+	return p.takeSource(addr, exempt)
+}
+
+// takeSource takes a token of the bucket of addr, exempt or not.
+func (p *preAuthBuckets) takeSource(addr netip.Addr, exempt bool) bool {
 	b := p.normal
-	for _, prefix := range p.exemptPrefixes {
-		if prefix.Contains(addr) {
-			b = p.exempt
-			break
-		}
+	if exempt {
+		b = p.exempt
 	}
 	if b == nil {
 		return true
 	}
 	return b.takeAddr(addr)
+}
+
+// preAuthShare is how many of the listener's streams that wait for their UUID a source may hold, under ceiling.
+func preAuthShare(ceiling int32, exempt bool) int32 {
+	if exempt {
+		return max(1, ceiling/preAuthExemptShareDivisor)
+	}
+	return max(1, ceiling/preAuthShareDivisor)
+}
+
+// preAuthShares counts the streams of a listener that wait for their UUID, by source (an IPv4 address, an IPv6
+// /64). Apart from the buckets, whose generations forget sources: an entry is there while its source has a stream
+// that waits, and goes at 0. A stream takes its source's after a place under the ceiling, so the entries are at most
+// the ceiling, and at most preAuthSources whatever it is: a source new to a full table is over its share.
+type preAuthShares struct {
+	mu sync.Mutex
+	n  map[[16]byte]int32
+}
+
+// take counts a stream of key, unless key holds limit already or is new to a full table.
+func (s *preAuthShares) take(key [16]byte, limit int32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.n[key]
+	if v >= limit || v == 0 && len(s.n) >= preAuthSources {
+		return false
+	}
+	if s.n == nil {
+		s.n = make(map[[16]byte]int32)
+	}
+	s.n[key] = v + 1
+	return true
+}
+
+// release counts one stream of key less.
+func (s *preAuthShares) release(key [16]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v := s.n[key]; v > 1 {
+		s.n[key] = v - 1
+	} else {
+		delete(s.n, key)
+	}
 }
 
 // sourceBuckets are the buckets of new streams by source, in two generations.
@@ -262,41 +326,47 @@ func (b *sourceBuckets) takeAddr(addr netip.Addr) bool {
 }
 
 // admitPreAuth gives a new stream of request its place among the streams that wait for their UUID: one of its
-// connection's serverPreAuthStreams, one of its listener's serverPreAuthCeiling, and a token of its source's bucket,
-// by request.RemoteAddr, the address of the connection (PROXY's, when the listener takes it), never
-// X-Forwarded-For. In that order: a check that refuses the stream gives back the places it took before; the token is
-// not given back, so it is taken last, only by a stream that will wait. release gives the places back; it may be
-// called more than once, from any goroutine, and gives them back once.
+// connection's serverPreAuthStreams, one of its listener's serverPreAuthCeiling, one of its source's share of that
+// ceiling, and a token of its source's bucket. Its source is request.RemoteAddr, the address of the connection
+// (PROXY's, when the listener takes it), never X-Forwarded-For. In that order: a check that refuses the stream gives
+// back the places it took before; the token is not given back, so it is taken last, only by a stream that will wait.
+// The share comes after the ceiling, so that its table holds no more sources than the ceiling streams. release gives
+// the places back; it may be called more than once, from any goroutine, and gives them back once.
 func (h *requestHandler) admitPreAuth(request *http.Request) (release func(), ok bool) {
 	c, _ := request.Context().Value(preAuthConnKey{}).(*preAuthConn)
 	limit := h.config.GetNormalizedServerPreAuthStreams()
-	if limit == 0 {
-		c = nil
-	}
 	ceiling := h.config.GetNormalizedServerPreAuthCeiling()
-	var waiting *atomic.Int32
-	if ceiling != 0 {
-		waiting = &h.preAuthWaiting
-	}
-	if c != nil && c.n.Add(1) > limit {
-		c.n.Add(-1)
-		return nil, false
-	}
-	if waiting != nil && !takeBelow(waiting, ceiling) {
-		if c != nil {
-			c.n.Add(-1)
-		}
-		return nil, false
-	}
+	addr, exempt, hasSource := h.buckets.source(request.RemoteAddr)
+
+	var held []func() // the places taken, to give back
 	free := func() {
-		if c != nil {
-			c.n.Add(-1)
-		}
-		if waiting != nil {
-			waiting.Add(-1)
+		for _, give := range held {
+			give()
 		}
 	}
-	if !h.buckets.take(request.RemoteAddr) {
+	if c != nil && limit != 0 {
+		if c.n.Add(1) > limit {
+			c.n.Add(-1)
+			return nil, false
+		}
+		held = append(held, func() { c.n.Add(-1) })
+	}
+	if ceiling != 0 {
+		if !takeBelow(&h.preAuthWaiting, ceiling) {
+			free()
+			return nil, false
+		}
+		held = append(held, func() { h.preAuthWaiting.Add(-1) })
+		if hasSource {
+			key := sourceKeyOf(addr)
+			if !h.preAuthShares.take(key, preAuthShare(ceiling, exempt)) {
+				free()
+				return nil, false
+			}
+			held = append(held, func() { h.preAuthShares.release(key) })
+		}
+	}
+	if hasSource && !h.buckets.takeSource(addr, exempt) {
 		free()
 		return nil, false
 	}

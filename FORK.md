@@ -335,9 +335,20 @@ no handshake.
     neither the connections nor the sources: within form A's handshake deadline (10 s, `xhttp-a-v1` §9), a source
     holds up to some 1,500 streams before their UUID and a relay's address some 15,000, and a few of them add up past
     what a node of 512 MiB has. Measured, a stream before its UUID holds 34 to 54 KiB of the server (below), so the
-    default is some 70 to 110 MiB; raycontrol is to render its own from the node's memory budget (memory-v1). Past it,
-    every new stream is refused until one leaves: a few sources at their buckets can hold the listener, which no
-    ceiling helps; it trades that for the process's memory;
+    default is some 70 to 110 MiB. **The default suits a node from about 1 GiB.** On one of 512 MiB it is more than
+    the Xray unit's whole Go limit (memory-v1: `MemoryMax` 134.4 MiB, Go limit 102.9 MiB), before any authenticated
+    connection: there `serverPreAuthCeiling` must be set from the memory budget. raycontrol renders it from memory-v1,
+    a share of the Go limit over the cost of a stream (the worst case, below); 2048 stays the default for the fork's
+    own users. Past it, every new stream is refused, for everyone, until one leaves;
+  - a place among those of its source, by the bucket's key (an IPv4 address, an IPv6 /64): a quarter of the ceiling,
+    half for a source in `serverPreAuthExempt`, at least 1 (512 and 1024 with the default), so that no one source holds
+    the listener: before it, two normal sources at their buckets filled 2048, and one relay's address alone. Not in
+    the bucket's tables, whose generations forget sources and would take a live count with them: a map of its own,
+    an entry for each source that has a stream waiting, gone at 0. It is taken after the ceiling's place, so it holds
+    no more sources than the ceiling streams, and 65,536 at most whatever the ceiling is: a source new to a full map is
+    over its share, `429`. None without a source, none with the ceiling off. What it does not stop: four sources at
+    their share fill the ceiling (two relays), and four /64s are one IPv6 /48 or less; many sources, as many /64s, fill
+    it still. That is the trade of the ceiling, the listener's availability for the process's memory;
   - a token of its source's bucket: `serverPreAuthRate` a second, `serverPreAuthBurst` at most, 50 and 1000 by default,
     by the address of `request.RemoteAddr` (the connection's, PROXY's when the listener takes it; never
     `X-Forwarded-For`, which a client writes), an IPv4 address or an IPv6 /64. The buckets of a listener are kept in two
@@ -358,15 +369,16 @@ no handshake.
   Past any of them it is answered `429`, with the headers and padding of any response, and nothing else is done. Go's
   h2 ends that response with its HEADERS and then resets the stream with `NO_ERROR`, as for any complete response whose
   request is still open (RFC 9113 §8.1): neither `REFUSED_STREAM` nor `INTERNAL_ERROR`. The checks go in that order:
-  the connection's, the listener's, the bucket. One that refuses the stream gives back the places it took before, so a
-  stream refused by the ceiling holds no place of its connection, and one refused by its connection or its bucket none
-  of the listener's; the token, which is not given back, is taken last, only by a stream that will wait. The
+  the connection's, the listener's, the source's share, the bucket. One that refuses the stream gives back the places
+  it took before, so a stream refused by the ceiling holds no place of its connection, and one refused by its
+  connection, its share or its bucket none of the listener's nor of its share; the token, which is not given back, is
+  taken last, only by a stream that will wait. The
   listener's place is taken only below the ceiling (compare and swap), so a flood at the ceiling never counts above
   it; a stream refused by its bucket holds a place of the listener for the time of the bucket's check, and at the
   ceiling another may be refused for it. The places are given back, once, when VLESS has found the user
   (`splitConn`'s `Authenticated`, which `Process` calls through an interface on the connection from before VLESS
-  Encryption) or when `ServeHTTP` returns, whichever is first; the token is not (a stream that authenticates has done
-  its handshake, and every user and leaked link has a UUID).
+  Encryption) or when `ServeHTTP` returns, whichever is first, all with one compare and swap; the token is not (a
+  stream that authenticates has done its handshake, and every user and leaked link has a UUID).
 
   Settings of `xhttpSettings`, for the server: `serverPreAuthStreams`, `serverPreAuthRate`, `serverPreAuthBurst`; left
   out, the default, raycontrol's starting numbers (`xhttp-a-v1` §9); `0` turns the limit off (the bucket, for either of
@@ -378,7 +390,8 @@ no handshake.
   `serverPreAuthCeiling`, the listener's: left out, 2048; `0` off; negative refused; field 38, `0` the default and
   negative off. What a stream holds before its UUID, measured (`TestXHTTPPreAuthMemory`, Linux amd64, Go 1.27, h2c,
   100 streams a connection, the server's `HeapInuse` + `StackInuse` after a GC, less that with the connections open,
-  over N; N = 1000 and 4000, each in a fresh process): 36 to 41 KiB in VLESS's read of its first 8 KiB, without VLESS
+  over N; N = 1000 and 4000, each in a fresh process; `XRAY_TEST_MEASURE=1 go test ./proxy/vless/inbound/ -run
+  'TestXHTTPPreAuthMemory$' -v`): 36 to 41 KiB in VLESS's read of its first 8 KiB, without VLESS
   Encryption; 34 to 39 KiB in VLESS Encryption's read of the client's hello; 47 to 54 KiB once its 1-RTT handshake is
   done, in the read of the first 8 KiB over it, with the ticket's session (§9). Two goroutines a stream (h2's handler,
   VLESS's `Process`), 12 to 18 KiB of stacks of it. Twice the ~20 KiB `xhttp-a-v1` §9 estimated. Not in it: what a
@@ -399,14 +412,15 @@ no handshake.
   when the config is built (`splithttp.ParsePreAuthExempt`) and when the listener starts, whatever buckets are on: a
   name or a bad prefix is refused; an IPv4 prefix mapped to IPv6 is taken as IPv4. Field 35 of the protobuf.
 
-  Hooks: in `hub.go`, the `buckets` and `preAuthWaiting` fields of `requestHandler` (made in `ListenXH`),
-  `ConnContext` of the server, the check at the top of the branch that gives a stream to the inbound (for a request
-  without a session) and `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in `config.proto`
-  (`config.pb.go` generated), the seven fields; in `infra/conf/transport_method.go`, their JSON and checks; in
-  `proxy/vless/inbound/inbound.go`, `Process`, the call once the user is found. Not for other uses of XHTTP: an
-  inbound other than VLESS never says `Authenticated`, so over XHTTP its streams of `stream-one` count for their life
-  (128 at once on a connection and 2048 on the listener by default, where Go's h2 takes 250 a connection), and every
-  new one takes a token; a stream-down GET of the other modes is not limited.
+  Hooks: in `hub.go`, the `buckets`, `preAuthWaiting` and `preAuthShares` fields of `requestHandler` (made in
+  `ListenXH`), `ConnContext` of the server, the check at the top of the branch that gives a stream to the inbound (for a
+  request without a session) and `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in
+  `config.proto` (`config.pb.go` generated), the seven fields; in `infra/conf/transport_method.go`, their JSON and
+  checks; in `proxy/vless/inbound/inbound.go`, `Process`, the call once the user is found. Not for other uses of XHTTP:
+  an inbound other than VLESS never says `Authenticated`, so over XHTTP its streams of `stream-one` count for their life
+  (128 at once on a connection by default, where Go's h2 takes 250), and every new one takes a token: such a listener
+  holds at most the ceiling's streams of `stream-one` at once in all, 2048 by default, and a source its share, whether
+  they wait for anything or not. A stream-down GET of the other modes is not limited.
 - **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead of
   a panic at each session the server makes (the session's channel is made with that length).
 
@@ -450,20 +464,28 @@ no handshake.
   `TestPreAuthCeiling`: with a ceiling of 5, six sources, a stream each within its bucket: one `429`; one without a
   source at the ceiling: `429`; `Authenticated` (twice is once), a stream that ends and one the inbound closes give the
   place back to the next, an authenticated one that ends gives no more; off, 2058 are taken and nothing is counted;
-  over h2c, two connections share the listener's 3. Without the check, all are taken; without the place given back,
-  the next is refused; with it given back each time, two are taken. `TestPreAuthCeilingTakesNothing`: refused by the
-  ceiling, a stream leaves its connection's places and its bucket's tokens as they were, and the token is there for
-  the next (with the bucket checked first, it took one; without its connection's place given back, it held it);
-  refused by its connection or its bucket, it holds no place of the listener (without it given back, it does).
+  over h2c, two connections of 127.0.0.1 share its 3 of 12. Without the check, all are taken; without the place given
+  back, the next is refused; with it given back each time, two are taken. `TestPreAuthCeilingTakesNothing`: refused
+  by the ceiling, a stream leaves its connection's places and its bucket's tokens as they were, and the token is
+  there for the next (with the bucket checked first, it took one; without its connection's place given back, it held
+  it); refused by its connection or its bucket, it holds no place of the listener (without it given back, it does).
   `TestPreAuthCeilingRace`, under `-race`: 32 goroutines open 9600 streams on 8 connections, against a ceiling of 16
   and 4 a connection, each authenticated before, after or as it ends, twice at once, or never: the counts are never
   below 0 nor above the ceiling, and end at 0 (with the place given back each time, they go below 0; without it given
-  back, they end at 16). `infra/conf/xhttp_fork_test.go`: `serverPreAuthCeiling` left out, set, `0`, in `extra`,
-  negative, in `extra` too (taken without the check).
-- `proxy/vless/inbound/preauth_memory_test.go`, `TestXHTTPPreAuthMemory` (skipped with `-short`; some 10 s): the
-  measure above, in its log. Each measure is a server process of its own, its client another, so that neither the
-  client's memory nor a measure before is counted. It checks nothing: the number is for this file and raycontrol's
-  budget.
+  back, they end at 16); with 6 sources, a source's count is never below 1 nor above its share, and the map is empty
+  at the end (with the share never given back, it is not). `TestPreAuthShare`: with a ceiling of 12, a source takes
+  3 of 5 and gives back its connection's place and its token for the other 2, by IPv4 address and by /64, an exempt
+  one 6; the others take the rest of the ceiling, and a source has its place back once a stream of its is
+  authenticated or ends; none without a source or with the ceiling off. Without the check, a source takes 5; with the
+  exempt share as the others', 3; with the share never given back, the next is refused. `TestPreAuthShareTable`: a
+  full map of 65,536 refuses a new source, not one in it, and makes room at 0 (without the bound, it grows).
+  `TestPreAuthCeilingTakesNothing` also: refused by its share, a stream gives back its connection's place and the
+  ceiling's and takes no token (without that, it holds them). `infra/conf/xhttp_fork_test.go`:
+  `serverPreAuthCeiling` left out, set, `0`, in `extra`, negative, in `extra` too (taken without the check).
+- `proxy/vless/inbound/preauth_memory_test.go`, `TestXHTTPPreAuthMemory`, only with `XRAY_TEST_MEASURE=1` (some
+  10 s; not in CI): the measure above, in its log. Each measure is a server process of its own, its client another,
+  so that neither the client's memory nor a measure before is counted. It checks nothing: the number is for this file
+  and raycontrol's budget.
 - `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
   in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a

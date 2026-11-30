@@ -52,15 +52,15 @@ const (
 // is the connection's, not the stream's. A client in another process opens N
 // streams, 100 a connection; the server's HeapInuse + StackInuse after a GC,
 // once they all wait, less that once the connections are open, over N. Without
-// -race, which makes both bigger. In
-// three states: VLESS without VLESS Encryption, where Process waits in the read
+// -race, which makes both bigger. It checks nothing and takes some 10 s, so it
+// runs only with XRAY_TEST_MEASURE=1. In three states: VLESS without VLESS Encryption, where Process waits in the read
 // of the request's first 8 KiB; VLESS Encryption whose client sent nothing,
 // where it waits in the read of the client's hello; and VLESS Encryption whose
 // 1-RTT handshake is done, where it waits in the read of the first 8 KiB again,
 // over the encrypted connection, and the ticket's session (FORK.md, 9) is kept.
 func TestXHTTPPreAuthMemory(t *testing.T) {
-	if testing.Short() {
-		t.Skip("opens 15,000 streams")
+	if os.Getenv("XRAY_TEST_MEASURE") != "1" {
+		t.Skip("a measure, not a check: XRAY_TEST_MEASURE=1 runs it")
 	}
 	for _, mode := range []string{"plain", "enc-silent", "enc-1rtt"} {
 		for _, n := range []int{1000, 4000} {
