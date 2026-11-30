@@ -164,13 +164,40 @@ func TestHelloPaddingGrows(t *testing.T) {
 	defer c.Close()
 	defer s.Close()
 	rs := &readSizes{Conn: s}
-	go server.Handshake(rs, nil)
+	done := make(chan error, 1)
+	go func() { _, err := server.Handshake(rs, nil); done <- err }()
 	// The hello and the header of its padding, not the padding.
 	go client.Handshake(&truncated{Conn: c, n: 16 + 1088 + 18 + maxPfsKeyExchangeLength + 18})
-	time.Sleep(500 * time.Millisecond) // the server waits in the padding's read
+	// The server reaches the padding's read: readGrowing's first read is
+	// 4 KiB, the only read of that size; every earlier one is at most 1232.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		rs.mu.Lock()
+		got := rs.max
+		rs.mu.Unlock()
+		if got == 4096 {
+			break
+		}
+		if got > 4096 {
+			t.Fatal("a read of ", got, " bytes, for padding never sent")
+		}
+		select {
+		case err := <-done:
+			t.Fatal("the server ended before the padding's read: ", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the server never reached the padding's read (largest read ", got, ")")
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // still waiting in that read, not past it
+	select {
+	case err := <-done:
+		t.Fatal("the server ended without the padding: ", err)
+	default:
+	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	if rs.max > 4096 {
+	if rs.max != 4096 {
 		t.Fatal("a read of ", rs.max, " bytes, for padding never sent")
 	}
 }

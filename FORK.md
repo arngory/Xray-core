@@ -403,7 +403,8 @@ no handshake.
 
   That is the idle cost, what a stream holds when its client sends nothing more. **What a client can make a stream
   hold**, on purpose, adds:
-  - the client's padding (§9): up to 64 KiB, if it sends that much; the key exchange is capped at 1232 bytes;
+  - the client's padding (§9): up to 64 KiB, once it has sent a little over 32 KiB; the key exchange is capped at 1232
+    bytes;
   - its request's data that the server has not read, in h2's buffer of the stream: up to the stream's window, and a
     connection's streams together up to the connection's. The server is not always reading: its hello waits for a
     window the client opens, or for the gaps of its padding. With `xhttp-a-v1` §9's `h2Params` (3 MiB a connection,
@@ -579,8 +580,9 @@ an address slow that; over XHTTP (§8) the streams of a connection cost no REALI
     learns the client's. `ParsePadding` takes a sum of lengths up to 65,553, so a record of up to 65,535, which is what
     its 16-bit length carries: the whole hello is then 16 + 1088 + 1250 + 65,553 = 67,907 bytes, read in its pieces,
     never at once. So the padding is read into a buffer that grows as it comes (`readGrowing`, from 4 KiB, doubling, to
-    the length declared): a length declared costs what the client sends, and to make a stream hold 64 KiB it sends
-    64 KiB.
+    the length declared): a length declared but not sent costs 4 KiB. The buffer doubles once it is full, before the
+    next read, so it holds at most about twice what the client has sent: 32 KiB sent hold the 64 KiB buffer (and the
+    32 KiB one, garbage until the next collection).
 
   Hooks in `server.go`: the check after `too short length`, the constant and `readGrowing` at the end of the file.
   Tests: `proxy/vless/encryption/hello_test.go`. A hello crafted as the client writes it, its key exchange of 1232
