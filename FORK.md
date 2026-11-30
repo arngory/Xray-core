@@ -385,10 +385,12 @@ no handshake.
   `NO_ERROR`. `infra/conf/xhttp_fork_test.go`: the three settings, left out, set, `0`, in `extra`, negative.
   `TestPreAuthExempt`: an exempt source, by default, takes 10,000 streams, more than another's 1000, and no more (with
   its bucket taken out of the code, it takes all); left out, its numbers follow the others': with their rate or burst
-  off it takes all, set it keeps its own (with fixed defaults, 10,000 of 10,010); with smaller numbers, by address, IPv4
-  mapped or not, IPv6 by /64, and its rate; with its bucket off, all; the limit of a connection holds; a name in the
-  list is refused even with every bucket off (taken without the check, as before this). In `infra/conf`: the list
-  normalized, in `extra` too, bad entries refused; the two numbers left out, set, `0`, negative.
+  off they are off together and it takes all 10,010, set they hold (5), and with the others' at 1 a second and 2 they
+  are 10 and 20 (with fixed defaults, it takes 10,000 of 10,010 with the others off); with smaller numbers, by address,
+  IPv4 mapped or not, IPv6 by /64, and its rate; with its bucket off, all; the limit of a connection holds; a name in
+  the list is refused even with every bucket off (taken without the check, as before this). In `infra/conf`: the list
+  normalized, in `extra` too, bad entries refused; the two numbers left out, set, `0`, negative, and left out with the
+  others' rate off and burst 300 (0 and 3000), or with the others' rate off and their own rate 7 (7 and 10,000).
 - `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
   in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a
