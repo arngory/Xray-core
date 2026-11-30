@@ -171,12 +171,42 @@ func TestRetryPauseEndsWithContext(t *testing.T) {
 
 // testKernel is the system dialer under DialSystem: it fails a dial with
 // fail's errno, or connects it to a pipe and says so on connected if set,
-// and keeps the addresses dialed.
+// and keeps the addresses dialed. Its routes: with routed, the addresses
+// it has a route to; without, all but those a dial fails to with
+// ENETUNREACH, which is then the kernel's own.
 type testKernel struct {
 	fail      func(dest net.Destination) syscall.Errno
+	routed    func(addr net.Address) bool
 	connected chan struct{}
 	mu        sync.Mutex
 	dialed    []string
+	lookups   int // of routes
+}
+
+// noRouteTo is the route lookup of freedom's limits (noRouteTo).
+func (k *testKernel) noRouteTo(p *internet.FamilyPick, port net.Port) bool {
+	k.mu.Lock()
+	k.lookups++
+	k.mu.Unlock()
+	return k.noRoute(p.Picked, port)
+}
+
+func (k *testKernel) noRoute(addr net.Address, port net.Port) bool {
+	if k.routed != nil {
+		return !k.routed(addr)
+	}
+	return k.fail(net.TCPDestination(addr, port)) == syscall.ENETUNREACH
+}
+
+// syns is the dials that sent a SYN: to an address with a route.
+func (k *testKernel) syns(dialed []string) int {
+	n := 0
+	for _, a := range dialed {
+		if !k.noRoute(net.ParseAddress(strings.Trim(a, "[]")), 443) {
+			n++
+		}
+	}
+	return n
 }
 
 func (k *testKernel) Dial(_ context.Context, _ net.Address, dest net.Destination, _ *internet.SocketConfig) (gonet.Conn, error) {
@@ -218,9 +248,11 @@ func systemDialer() *testDialer {
 func useKernel(t *testing.T, ips []net.IP, k *testKernel) {
 	internet.InitSystemDialer(&testDNS{ips: ips}, nil)
 	internet.UseAlternativeSystemDialer(k)
+	restore := UseNoRouteTo(k.noRouteTo)
 	t.Cleanup(func() {
 		internet.InitSystemDialer(nil, nil)
 		internet.UseAlternativeSystemDialer(nil)
+		restore()
 	})
 }
 
@@ -271,18 +303,23 @@ func TestDeadFamilyOfAName(t *testing.T) {
 	}
 }
 
-// The node's conntrack guard refuses every new connection with ENETUNREACH
-// (reject with icmpx no-route), as no route does: a name with addresses of
-// both families is dialed once in each, the dials end, and the connection
-// takes one token, as one to an IP does; the guard does not cost its users
-// more.
-func TestGuardRefusalOfANameTakesOneToken(t *testing.T) {
-	k := &testKernel{fail: func(dest net.Destination) syscall.Errno {
-		if dest.Address.IP().Equal(v4Addr) || dest.Address.IP().Equal(v6Addr) {
-			return syscall.ENETUNREACH
-		}
-		return 0
-	}}
+// ENETUNREACH while the node has a route to the address: a router's ICMP
+// net unreachable answering a SYN that went, or the node's conntrack guard
+// (reject with icmpx no-route). The dial to the name's other family takes
+// a token of its own: under the guard a name with addresses of both
+// families is dialed once in each, the dials end, and the connection takes
+// two tokens. Only an ENETUNREACH of the node's own, no route, sent no SYN
+// and lets the next dial go unpaid (TestDeadFamilyOfAName).
+func TestNetUnreachableWithARouteTakesTwoTokens(t *testing.T) {
+	k := &testKernel{
+		fail: func(dest net.Destination) syscall.Errno {
+			if dest.Address.IP().Equal(v4Addr) || dest.Address.IP().Equal(v6Addr) {
+				return syscall.ENETUNREACH
+			}
+			return 0
+		},
+		routed: func(net.Address) bool { return true },
+	}
 	useKernel(t, []net.IP{v6Addr, v4Addr}, k)
 	lt := newLimitTest(t, &connlimit.Config{Rate: 1, Burst: 2, FailedRate: 1, FailedBurst: 1})
 	lt.h.resolveStrategy = internet.DomainStrategy_USE_IP
@@ -293,13 +330,53 @@ func TestGuardRefusalOfANameTakesOneToken(t *testing.T) {
 	if dialed := fmt.Sprint(k.reset()); d.count() != 2 || dialed != "[[2001:db8::1] 192.0.2.1]" && dialed != "[192.0.2.1 [2001:db8::1]]" {
 		t.Fatal("dialed ", dialed, " in ", d.count(), " dials")
 	}
-	// One token of the two is left, and nothing is owed.
-	lt.start("u5", tcpDest, systemDialer()).running(t)
-	lt.counts(map[string]int64{})
-	if err := lt.start("u5", tcpDest, systemDialer()).wait(t, 5*time.Second); errors.Cause(err) != connlimit.ErrLimit {
-		t.Fatal("a third token: ", err)
+	// Both tokens are spent, and the routes were looked up once, after the
+	// first ENETUNREACH.
+	if err := lt.start("u5", tcpDest, failWith(dialError(syscall.ECONNREFUSED))).wait(t, 5*time.Second); errors.Cause(err) != connlimit.ErrLimit {
+		t.Fatal("a token left for the next connection, which dialed: ", err)
 	}
 	lt.counts(map[string]int64{"u5/rate": 1})
+	if k.lookups != 1 {
+		t.Fatal("route lookups: ", k.lookups, ", want 1")
+	}
+}
+
+// Never two SYNs for one token: a name whose IPv6 address a router answers
+// with ICMP net unreachable (the node has a route, the SYN went) and whose
+// IPv4 one does not answer. With three tokens, three dials, every one a
+// SYN, whichever family is picked first; and no route lookup but after
+// ENETUNREACH.
+func TestNameDialsSendOneSYNAToken(t *testing.T) {
+	k := &testKernel{
+		fail: func(dest net.Destination) syscall.Errno {
+			if dest.Address.Family().IsIPv6() {
+				return syscall.ENETUNREACH
+			}
+			return syscall.EHOSTUNREACH
+		},
+		routed: func(net.Address) bool { return true },
+	}
+	useKernel(t, []net.IP{v6Addr, v4Addr}, k)
+	seen := map[bool]bool{}
+	for i := 0; i < 200 && len(seen) < 2; i++ {
+		// The dispatcher paid the first: two more with a burst of 2.
+		lt := newLimitTest(t, &connlimit.Config{Rate: 1, Burst: 2})
+		lt.h.resolveStrategy = internet.DomainStrategy_USE_IP
+		k.lookups = 0
+		err := lt.start("u5", name, systemDialer(), paid).wait(t, 5*time.Second)
+		dialed := k.reset()
+		if errors.Cause(err) != connlimit.ErrLimit || len(dialed) != 3 || k.syns(dialed) != 3 {
+			t.Fatal("dialed ", dialed, " for 3 tokens: ", err)
+		}
+		lt.counts(map[string]int64{"u5/rate": 1})
+		if want := strings.Count(fmt.Sprint(dialed), "2001:db8::1"); k.lookups > want {
+			t.Fatal("route lookups ", k.lookups, " for ", want, " ENETUNREACH")
+		}
+		seen[dialed[0] == "[2001:db8::1]"] = true
+	}
+	if len(seen) < 2 {
+		t.Fatal("200 picks were all of one family")
+	}
 }
 
 // A family found with no route is not dialed again for the connection,

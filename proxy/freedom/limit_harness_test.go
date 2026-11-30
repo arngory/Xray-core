@@ -29,6 +29,13 @@ import (
 // of the users on a clock of their own. The tests through a VLESS inbound
 // are in limit_inbound_test.go.
 
+// UseNoRouteTo replaces the route lookup of the limits until restore.
+func UseNoRouteTo(f func(*internet.FamilyPick, net.Port) bool) (restore func()) {
+	old := noRouteTo
+	noRouteTo = f
+	return func() { noRouteTo = old }
+}
+
 // limitPolicy is a policy manager whose level 0 has limits.
 type limitPolicy struct {
 	policy.DefaultManager

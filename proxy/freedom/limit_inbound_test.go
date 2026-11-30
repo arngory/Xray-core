@@ -926,6 +926,8 @@ func TestInboundDeadFamily(t *testing.T) {
 	refusing := &refusingDialer{SystemDialer: &internet.DefaultSystemDialer{}, refuseIPv6: true, errno: syscall.ENETUNREACH}
 	internet.UseAlternativeSystemDialer(refusing)
 	defer internet.UseAlternativeSystemDialer(nil)
+	// The node's kernel has no route for IPv6: its ENETUNREACH sent nothing.
+	defer freedom.UseNoRouteTo(func(p *internet.FamilyPick, _ net.Port) bool { return p.Picked.Family().IsIPv6() })()
 
 	n := startNode(t, nodeConfig{
 		// A token for each connection: the dial after ENETUNREACH, which

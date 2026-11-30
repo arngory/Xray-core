@@ -224,6 +224,7 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	pick := takeFamilyPick(ctx) // fork: the connection limits (family.go)
 	var src net.Address
 	outbounds := session.OutboundsFromContext(ctx)
 	var outboundName string
@@ -254,8 +255,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
 		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
-		pick := familyPickFromContext(ctx) // fork: the connection limits (family.go)
-		ips = pick.steer(ips)
+		ips = pick.steer(ips) // fork
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
 			if sockopt.DomainStrategy.ForceIP() {
@@ -263,7 +263,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			}
 		} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {
 			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
-			pick.picked(dest.Address) // fork
+			pick.picked(dest.Address, src, sockopt) // fork
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else {
 			return TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())

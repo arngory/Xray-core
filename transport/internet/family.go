@@ -4,6 +4,9 @@ package internet
 
 import (
 	"context"
+	go_errors "errors"
+	"sync/atomic"
+	"syscall"
 
 	"github.com/xtls/xray-core/common/net"
 )
@@ -23,19 +26,31 @@ type FamilyPick struct {
 	// it before the dial. Both: the name had addresses of both families.
 	Picked net.Address
 	Both   bool
+
+	// The source address and the socket options of the dial to Picked.
+	src     net.Address
+	sockopt *SocketConfig
 }
 
 type familyPickKey struct{}
 
-// ContextWithFamilyPick has DialSystem steer and report its pick of a
-// name's address in p.
+// ContextWithFamilyPick has the first DialSystem under ctx, and no other,
+// steer and report its pick of a name's address in p. Another DialSystem
+// under the same context (a dialerProxy's outbound, a lookup of ECH's over
+// DoH; another goroutine, maybe) finds none.
 func ContextWithFamilyPick(ctx context.Context, p *FamilyPick) context.Context {
-	return context.WithValue(ctx, familyPickKey{}, p)
+	slot := new(atomic.Pointer[FamilyPick])
+	slot.Store(p)
+	return context.WithValue(ctx, familyPickKey{}, slot)
 }
 
-func familyPickFromContext(ctx context.Context) *FamilyPick {
-	p, _ := ctx.Value(familyPickKey{}).(*FamilyPick)
-	return p
+// takeFamilyPick is the pick of ctx, which no other DialSystem gets after.
+func takeFamilyPick(ctx context.Context) *FamilyPick {
+	slot, _ := ctx.Value(familyPickKey{}).(*atomic.Pointer[FamilyPick])
+	if slot == nil {
+		return nil
+	}
+	return slot.Swap(nil)
 }
 
 // steer is the addresses of a name to pick from: without Dead's family
@@ -63,8 +78,52 @@ func (p *FamilyPick) steer(ips []net.IP) []net.IP {
 	return other
 }
 
-func (p *FamilyPick) picked(addr net.Address) {
-	if p != nil {
-		p.Picked = addr
+// picked keeps the dial's address, but for a dial through a dialerProxy:
+// its errors are not the node's.
+func (p *FamilyPick) picked(addr net.Address, src net.Address, sockopt *SocketConfig) {
+	if p != nil && len(sockopt.DialerProxy) == 0 {
+		p.Picked, p.src, p.sockopt = addr, src, sockopt
 	}
+}
+
+// NoRoute reports whether the kernel has no route to Picked, as the dial's
+// socket looked it up: the connect of a UDP socket with the dial's source
+// address, its mark and interface (sockopt) and the dialer controllers
+// looks the route up, sends nothing, and fails with ENETUNREACH without
+// one. Anything else is false: a route, an error of another kind, a system
+// dialer not the default one (its sockets are not seen here), no pick.
+func (p *FamilyPick) NoRoute(port net.Port) bool {
+	if p == nil || p.Picked == nil {
+		return false
+	}
+	if _, ok := effectiveSystemDialer.(*DefaultSystemDialer); !ok {
+		return false
+	}
+	dest := &net.UDPAddr{IP: p.Picked.IP(), Port: int(port)}
+	d := net.Dialer{Control: func(network, _ string, c syscall.RawConn) error {
+		for _, ctl := range Controllers {
+			if err := ctl(network, dest.String(), c); err != nil {
+				return err
+			}
+		}
+		if p.sockopt == nil {
+			return nil
+		}
+		var sockErr error
+		if err := c.Control(func(fd uintptr) {
+			sockErr = applyOutboundSocketOptions(network, dest.String(), fd, p.sockopt)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}}
+	if src := resolveSrcAddr(net.Network_UDP, p.src); src != nil {
+		d.LocalAddr = src
+	}
+	conn, err := d.Dial("udp", dest.String())
+	if err != nil {
+		return go_errors.Is(err, syscall.ENETUNREACH)
+	}
+	conn.Close()
+	return false
 }

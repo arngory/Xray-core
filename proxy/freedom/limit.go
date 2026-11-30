@@ -34,8 +34,9 @@ type limitLease struct {
 	final bool
 	// pick is the dialer's pick of a name's address, and the family the
 	// next dials pass over; noRoute, by net.AddressFamily (IPv4, IPv6), the
-	// families a dial found with no route (ENETUNREACH); unpaid, the next
-	// dial is one to the other family after ENETUNREACH, which sent no SYN.
+	// families a dial found unreachable as a network (ENETUNREACH);
+	// unpaid, the next dial is the one to the other family after an
+	// ENETUNREACH of the node's own, which sent no SYN (steer).
 	pick    internet.FamilyPick
 	noRoute [2]bool
 	unpaid  bool
@@ -151,7 +152,7 @@ func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conn
 		if l.tcp != nil {
 			l.tcp.Failed(err)
 		}
-		steered := l.steer(err)
+		steered := l.steer(err, dest.Port)
 		l.final = connlimit.Final(err) && !steered
 		return conn, err
 	}
@@ -174,16 +175,21 @@ func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conn
 // steer takes the error of a TCP dial of a name with addresses of both
 // families (DialSystem picks one at random): when the node could not reach
 // the one picked (ENETUNREACH, EHOSTUNREACH), the next dials go to the
-// other family, unless that one has no route; true when they do. The dial
-// to the other family is the next attempt, to one address. After
-// ENETUNREACH (no route, or the node's conntrack guard: reject with icmpx
-// no-route) no SYN went, and that one dial takes no token: the guard costs
-// a connection one token, as for an IP. After EHOSTUNREACH a SYN may have
-// gone, and it takes its token as any dial again. Never more SYNs a token
-// (which is why happyEyeballs, conn-limit-v1 §10.2 item 9, is not used); a
-// connection has one unpaid dial at most, as a family once found with no
-// route is not steered to again.
-func (l *limitLease) steer(err error) bool {
+// other family, unless a dial found that one unreachable as a network too;
+// true when they do. The dial to the other family is the next attempt, to
+// one address, and takes its token, but in one case: the ENETUNREACH was
+// the node's own, it has no route to the address (noRouteTo, with the
+// dial's source, mark and interface; any doubt pays), and no SYN went.
+// ENETUNREACH with a route is a router's ICMP net unreachable (ICMPv6 no
+// route) answering a SYN that went, or a local reject, as the node's
+// conntrack guard's (reject with icmpx no-route, conn-limit-v1 §6.3):
+// those pay, so a dial never sends more than one SYN a token. Under the
+// guard a connection to such a name takes two tokens, one to an IP one. A
+// connection has one unpaid dial at most, as a family once found
+// unreachable is not steered to again. happyEyeballs, which races all of a
+// name's addresses under one token, is not used (conn-limit-v1 §10.2 item
+// 9).
+func (l *limitLease) steer(err error, port net.Port) bool {
 	p := &l.pick
 	if p.Picked == nil || !p.Both || !connlimit.Unreachable(err) {
 		return false
@@ -197,9 +203,15 @@ func (l *limitLease) steer(err error) bool {
 		return false
 	}
 	p.Dead = p.Picked
-	l.unpaid = noRoute
+	l.unpaid = noRoute && noRouteTo(p, port)
 	return true
 }
+
+// noRouteTo reports whether the kernel has no route to the address picked,
+// as the dial's socket looked it up (FamilyPick.NoRoute: a UDP socket's
+// connect, which sends nothing). Only after a dial's ENETUNREACH, a rare
+// error; a variable for the tests.
+var noRouteTo = (*internet.FamilyPick).NoRoute
 
 // limitPacketConn is a UDP session's socket: PacketWriter and PacketReader
 // send and receive through it.

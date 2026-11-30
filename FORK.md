@@ -69,8 +69,8 @@ New:
 - `infra/conf/policy_limits.go` — the JSON.
 - `app/dispatcher/connlimit.go` — `admit`: the token before routing.
 - `proxy/freedom/limit.go` — the place, the dial loop, the UDP socket's accounting.
-- `transport/internet/family.go` — `FamilyPick`: what `DialSystem` picked of a name's addresses, and the family the
-  next pick passes over (below).
+- `transport/internet/family.go` — `FamilyPick`: what `DialSystem` picked of a name's addresses, the family the next
+  pick passes over, and the route lookup of the address picked (below).
 
 Hooks in upstream's files:
 
@@ -86,15 +86,22 @@ Hooks in upstream's files:
     takes a token, ECONNREFUSED, ENETUNREACH and EPERM are not dialed again, and the pause ends with the context.
     But a name with addresses of both families (`sockopt.domainStrategy` `UseIP`, `DialSystem` picks one at random):
     when the node could not reach the one picked (ENETUNREACH, EHOSTUNREACH), the next dials go to the other family and
-    ENETUNREACH is not final, unless a dial found the other family with no route too. Without it, on a node with IPv6 on
-    and no route for it, a connection to such a name failed whenever the pick was IPv6 (24 of 50 on a bench; 3 of 100
-    without limits, where upstream's loop dials five times whatever the error). The dial to the other family is the next
-    attempt, to one address. After ENETUNREACH it takes no token: no SYN went, and raycontrol's conntrack guard refuses
-    with the same ENETUNREACH (`reject with icmpx no-route`, conn-limit-v1 §6.3), so under the guard a connection to
-    such a name costs one token, as one to an IP does; a connection has one such dial at most. After EHOSTUNREACH a SYN
-    may have gone, and it takes its token. A failure is charged as any. Never more SYNs than tokens (`happyEyeballs`
-    would race all of a name's addresses under one token: raycontrol `docs/spec/conn-limit-v1.md` §10.2 item 9). An IP,
-    and a name of one family, stay as they were;
+    ENETUNREACH is not final, unless a dial found the other family unreachable as a network too. Without it, on a node
+    with IPv6 on and no route for it, a connection to such a name failed whenever the pick was IPv6 (24 of 50 on a
+    bench; 3 of 100 without limits, where upstream's loop dials five times whatever the error). The dial to the other
+    family is the next attempt, to one address, and takes its token, but in one case: the ENETUNREACH was the node's own
+    and sent no SYN, that is, a route lookup finds no route to the address picked (`FamilyPick.NoRoute`: the connect of
+    a UDP socket, which sends nothing, with the dial's source address, `sockopt.mark` and `sockopt.interface` and the
+    dialer controllers; only after ENETUNREACH). Any doubt pays: a route, the lookup failing otherwise, a system dialer
+    not the default one. ENETUNREACH with a route is a router's ICMP net unreachable (ICMPv6 no route) answering a SYN
+    that went (`tcp_v4_err`, `tcp_v6_err` in SYN_SENT), or a local `reject`: so a dial never sends more than one SYN a
+    token. One such reject is the conntrack guard (raycontrol `docs/spec/conn-limit-v1.md` §6.3), which refuses with
+    `reject with icmpx no-route`, an ENETUNREACH: under it a connection to a name of both families takes two tokens, one
+    to an IP one. That is accepted: the guard is for an outage, and one SYN a token matters more. A connection has one
+    unpaid dial at most, as a family once found unreachable is not steered to again. A failure is charged as any. The
+    name is looked up again for each dial; if the records change between lookups to only the dead family, the next error
+    sees one family and ends the dials as for such a name. `happyEyeballs` would race all of a name's addresses under
+    one token (conn-limit-v1 §10.2 item 9). An IP, and a name of one family, stay as they were;
   - `lease.done()` before each of the two `h.blackhole` calls: a blackholed connection holds no place for its 30 to
     90 s;
   - `lease.evictable(timer)` after the idle timer is made;
@@ -106,8 +113,12 @@ Hooks in upstream's files:
 
   The UDP pairs need no hook: `limit.go` puts its own `net.PacketConn` inside the `PacketConnWrapper` the dialer
   returns, and `PacketWriter` and `PacketReader` send and receive through it.
-- `transport/internet/dialer.go`, `DialSystem`: a name's addresses go through the `FamilyPick` of the dial's context,
-  if any, before one is picked, and the pick is kept in it (`limit.go` puts it there for a TCP dial with limits).
+- `transport/internet/dialer.go`, `DialSystem`: it takes the `FamilyPick` of the dial's context first thing
+  (`limit.go` puts one there for a TCP dial with limits), so that no other `DialSystem` under the same context sees it:
+  a `dialerProxy`'s outbound, dispatched in a goroutine of its own by `redirect`, or a lookup of ECH's over DoH would
+  otherwise steer its own name by it and write it while `limit.go` reads it. A name's addresses go through the pick
+  before one is picked, and the pick, its source address and socket options are kept in it (not through a `dialerProxy`,
+  whose errors are not the node's).
 
 Not limited, or not exactly: an outbound other than freedom takes the token in the dispatcher but holds no place; a
 dial that races several addresses (`happyEyeballs`) pays one token; a freedom reached through another outbound's
@@ -121,7 +132,9 @@ holds its place but its pairs are not seen (it never gives way either). raycontr
 - `common/connlimit`: every limit on a fake clock.
 - `app/policy`, `infra/conf`, `app/dispatcher`: the limiter of a level and its counters, the JSON, `admit`.
 - `proxy/freedom/limit_test.go`, `eperm_test.go`: `Process` with a dialer and a clock of the test's; for a name's
-  families, `DialSystem` itself over a resolver and a kernel of the test's.
+  families, `DialSystem` itself over a resolver, a kernel and routes of the test's.
+- `transport/internet/family_test.go`: the pick is the first `DialSystem`'s alone; the route lookup: a socket option
+  that fails to apply counts as a route; run it under `unshare -rn` too, a node without routes, where it finds none.
 - `proxy/freedom/limit_inbound_test.go`: a whole Xray in the test's process, a VLESS inbound to freedom, the client
   spoken by the test (VLESS, mux, XUDP) or, once, an Xray client over REALITY and Vision: what a client sees at each
   limit, the counters through `StatsService`, the log, and that nothing changes without `limits`. One test waits the
