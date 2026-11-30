@@ -43,6 +43,7 @@ type requestHandler struct {
 	sessions       sync.Map
 	localAddr      net.Addr
 	socketSettings *internet.SocketConfig
+	buckets        *preAuthBuckets // fork: of new streams before their UUID, by source (FORK.md, 8)
 }
 
 type httpSession struct {
@@ -156,6 +157,15 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 	if sessionId == "" && h.config.Mode != "" && h.config.Mode != "auto" && h.config.Mode != "stream-one" && h.config.Mode != "stream-up" {
 		errors.LogInfo(context.Background(), "stream-one mode is not allowed")
+		writer.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	// fork: a server in stream-one takes a request of no other mode, and refuses it before a session is made
+	// for it: the session lived 30 s after the refusal, and a GET with its id was taken as its download, which
+	// nothing would ever fill (FORK.md, 8).
+	if h.config.Mode == "stream-one" && (sessionId != "" || seqStr != "") {
+		errors.LogInfo(context.Background(), "only stream-one mode is allowed")
 		writer.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -350,6 +360,19 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 		writer.WriteHeader(http.StatusOK)
 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
+		// fork: a stream of stream-one waits for its UUID within the limits of its connection and its source,
+		// or is answered 429 (FORK.md, 8).
+		var authenticated func()
+		if sessionId == "" {
+			var ok bool
+			if authenticated, ok = h.admitPreAuth(request); !ok {
+				errors.LogInfo(context.Background(), "too many streams before their UUID: 429")
+				writer.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			defer authenticated()
+		}
+
 		if sessionId != "" {
 			// after GET is done, the connection is finished. disable automatic
 			// session reaping, and handle it in defer
@@ -389,6 +412,11 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		}
 		if sessionId != "" { // if not stream-one
 			conn.reader = currentSession.uploadQueue
+		} else { // fork: the stream's deadlines, the handshake's among them (FORK.md, 8)
+			conn.deadlines = newStreamDeadlines(writer)
+			defer conn.deadlines.end()
+			httpSC.abort = conn.deadlines.abortWrite
+			conn.authenticated = authenticated
 		}
 
 		h.ln.addConn(stat.Connection(&conn))
@@ -411,6 +439,7 @@ type httpServerConn struct {
 	*done.Instance
 	io.Reader // no need to Close request.Body
 	http.ResponseWriter
+	abort func() // fork: ends a write in flight; nil but in stream-one (FORK.md, 8)
 }
 
 func (c *httpServerConn) Write(b []byte) (int, error) {
@@ -427,7 +456,14 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
 }
 
 func (c *httpServerConn) Close() error {
-	c.Lock()
+	// fork: a write in flight is ended, not waited for: to a client that does not read, it waited for good,
+	// and RemoveUser with it (FORK.md, 8).
+	if c.abort == nil {
+		c.Lock()
+	} else if !c.TryLock() {
+		c.abort()
+		c.Lock()
+	}
 	defer c.Unlock()
 	return c.Instance.Close()
 }
@@ -462,6 +498,11 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		sessions:       sync.Map{},
 		socketSettings: streamSettings.SocketSettings,
 	}
+	buckets, bucketsErr := newPreAuthBuckets(l.config) // fork (FORK.md, 8)
+	if bucketsErr != nil {
+		return nil, bucketsErr
+	}
+	handler.buckets = buckets
 	tlsConfig := getTLSConfig(streamSettings)
 	l.isH3 = len(tlsConfig.NextProtos) == 1 && tlsConfig.NextProtos[0] == "h3"
 
@@ -574,6 +615,8 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 			MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
 			Protocols:         protocols,
 			HTTP2:             http2Config,
+			IdleTimeout:       time.Duration(l.config.ServerIdleTimeout) * time.Second, // fork (FORK.md, 8)
+			ConnContext:       preAuthConnContext,                                      // fork (FORK.md, 8)
 		}
 		go func() {
 			if err := l.server.Serve(l.listener); err != nil {

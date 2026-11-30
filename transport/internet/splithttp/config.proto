@@ -53,4 +53,19 @@ message Config {
   string sessionIDTable = 28;
   RangeConfig sessionIDLength = 29;
   bytes h2Params = 30;
+  // fork: seconds a connection of h1 or h2 may stay without a request before the server closes it; 0 for none
+  // (FORK.md, 8).
+  int32 serverIdleTimeout = 31;
+  // fork: the streams of stream-one before their UUID: at once on a connection, and the bucket of a source (a
+  // second's tokens, and at most); 0 for the default, negative for none (FORK.md, 8).
+  int32 serverPreAuthStreams = 32;
+  int32 serverPreAuthRate = 33;
+  int32 serverPreAuthBurst = 34;
+  // fork: sources in these prefixes (CIDR) have a bucket of their own numbers: relays, whose clients all have the
+  // relay's address (FORK.md, 8).
+  repeated string serverPreAuthExempt = 35;
+  // fork: the bucket of a source in serverPreAuthExempt; 0 for the default, ten times the others' (off with
+  // theirs), negative for none (FORK.md, 8).
+  int32 serverPreAuthExemptRate = 36;
+  int32 serverPreAuthExemptBurst = 37;
 }

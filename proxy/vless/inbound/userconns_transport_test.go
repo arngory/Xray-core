@@ -49,35 +49,10 @@ func testTransports(t *testing.T) []testTransport {
 		return &internet.UnixListenerWrapper{UnixListener: ln.(*gonet.UnixListener)}
 	}
 
-	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
-	certPEM, keyPEM := ct.ToPEM()
-	keyPair, err := gotls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tlsConfig := &gotls.Config{Certificates: []gotls.Certificate{keyPair}, MinVersion: gotls.VersionTLS13}
-
-	// REALITY borrows the handshake of a real TLS 1.3 server: a local one.
-	dest := startTLSServer(t, tlsConfig)
-	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	shortID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	realityServer := (&reality.Config{
-		Dest:        dest,
-		Type:        "tcp",
-		ServerNames: []string{"localhost"},
-		PrivateKey:  privateKey.Bytes(),
-		ShortIds:    [][]byte{shortID},
-	}).GetREALITYConfig()
+	tlsConfig := newTLSConfig(t)
+	realityServerConfig, realityClient := newREALITY(t, tlsConfig)
+	realityServer := realityServerConfig.GetREALITYConfig()
 	goreality.DetectPostHandshakeRecordsLens(realityServer) // as the listener does
-	realityClient := &reality.Config{
-		ServerName:  "localhost",
-		Fingerprint: "chrome",
-		PublicKey:   privateKey.PublicKey().Bytes(),
-		ShortId:     shortID,
-	}
 
 	return []testTransport{
 		{name: "tcp", listen: listenTCP, raw: "*net.TCPConn"},
@@ -101,7 +76,44 @@ func testTransports(t *testing.T) []testTransport {
 			},
 			raw: "*net.TCPConn",
 		},
+		xhttpTransport(t), // fork (FORK.md, 8)
 	}
+}
+
+// newTLSConfig is the configuration of a TLS 1.3 server for localhost.
+func newTLSConfig(t *testing.T) *gotls.Config {
+	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
+	certPEM, keyPEM := ct.ToPEM()
+	keyPair, err := gotls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &gotls.Config{Certificates: []gotls.Certificate{keyPair}, MinVersion: gotls.VersionTLS13}
+}
+
+// newREALITY returns both sides of REALITY, which borrows the handshake of a
+// real TLS 1.3 server: a local one, of tlsConfig.
+func newREALITY(t *testing.T, tlsConfig *gotls.Config) (server, client *reality.Config) {
+	dest := startTLSServer(t, tlsConfig)
+	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	server = &reality.Config{
+		Dest:        dest,
+		Type:        "tcp",
+		ServerNames: []string{"localhost"},
+		PrivateKey:  privateKey.Bytes(),
+		ShortIds:    [][]byte{shortID},
+	}
+	client = &reality.Config{
+		ServerName:  "localhost",
+		Fingerprint: "chrome",
+		PublicKey:   privateKey.PublicKey().Bytes(),
+		ShortId:     shortID,
+	}
+	return server, client
 }
 
 // startTLSServer runs a TLS server that completes handshakes and reads until
@@ -241,47 +253,57 @@ func TestRemoveUserClosesEncryptedConnections(t *testing.T) {
 // TestRemoveUserDoesNotWaitForStalledClient removes a user whose client stopped
 // reading, so the server's send buffer is full. Closing the TLS or REALITY
 // connection would try to send close_notify into that buffer, for up to 5 s
-// over REALITY; RemoveUser must not wait for that.
+// over REALITY; RemoveUser must not wait for that. In flight: a write to the
+// client is blocked when RemoveUser comes, which over XHTTP holds the lock of
+// its stream.
 func TestRemoveUserDoesNotWaitForStalledClient(t *testing.T) {
 	for _, tr := range testTransports(t) {
-		t.Run(tr.name+"/native", func(t *testing.T) {
-			u := newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")
-			h := newHandler(newValidator(t, u))
-			var client *encryption.ClientInstance
-			h.decryption, client = newEncryption(t, 0)
-			d := &testDispatcher{stall: true, stalled: make(chan struct{})}
-			ln := tr.listen(t)
-			results := serveOn(t, h, d, ln, func(c gonet.Conn) (gonet.Conn, error) {
-				c.(interface{ SetWriteBuffer(int) error }).SetWriteBuffer(64 << 10)
-				if tr.server == nil {
-					return c, nil
+		for _, inFlight := range []bool{false, true} {
+			name := tr.name + "/native"
+			if inFlight {
+				name += "/in-flight"
+			}
+			t.Run(name, func(t *testing.T) {
+				u := newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")
+				h := newHandler(newValidator(t, u))
+				var client *encryption.ClientInstance
+				h.decryption, client = newEncryption(t, 0)
+				d := &testDispatcher{stall: true, inFlight: inFlight, stalled: make(chan struct{})}
+				ln := tr.listen(t)
+				results := serveOn(t, h, d, ln, func(c gonet.Conn) (gonet.Conn, error) {
+					if c, ok := c.(interface{ SetWriteBuffer(int) error }); ok { // over XHTTP, h2's window
+						c.SetWriteBuffer(64 << 10)
+					}
+					if tr.server == nil {
+						return c, nil
+					}
+					return tr.server(c)
+				})
+
+				conn, err := dialWith(tr.dialer(ln, client, 64<<10), u) // never reads
+				if err != nil {
+					t.Fatal(err)
 				}
-				return tr.server(c)
+				defer conn.Close()
+				select {
+				case <-d.stalled:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the send buffer did not fill up")
+				}
+
+				start := time.Now()
+				if err := h.RemoveUser(context.Background(), "u5"); err != nil {
+					t.Fatal(err)
+				}
+				if took := time.Since(start); took > 100*time.Millisecond {
+					t.Fatal("RemoveUser took ", took)
+				} else {
+					t.Log("RemoveUser took ", took)
+				}
+				waitResults(t, results, 1, time.Second)
+				checkTracked(t, h, 0, 0)
 			})
-
-			conn, err := dialWith(tr.dialer(ln, client, 64<<10), u) // never reads
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			select {
-			case <-d.stalled:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the send buffer did not fill up")
-			}
-
-			start := time.Now()
-			if err := h.RemoveUser(context.Background(), "u5"); err != nil {
-				t.Fatal(err)
-			}
-			if took := time.Since(start); took > 100*time.Millisecond {
-				t.Fatal("RemoveUser took ", took)
-			} else {
-				t.Log("RemoveUser took ", took)
-			}
-			waitResults(t, results, 1, time.Second)
-			checkTracked(t, h, 0, 0)
-		})
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/crypto"
@@ -20,6 +21,11 @@ import (
 type ServerSession struct {
 	PfsKey  []byte
 	NfsKeys sync.Map
+
+	// fork: the session's place in the budget of its instance (FORK.md, 9).
+	issued  int64        // Unix seconds of its ticket
+	keys    atomic.Int64 // in NfsKeys and counted in the budget
+	evicted bool         // out of Sessions, under RWLock
 }
 
 type ServerInstance struct {
@@ -35,9 +41,10 @@ type ServerInstance struct {
 
 	RWLock   sync.RWMutex
 	Closed   bool
-	Lasts    map[int64][16]byte
 	Tickets  [][16]byte
 	Sessions map[[16]byte]*ServerSession
+
+	entries atomic.Int64 // fork: sessions and their keys, in the budget (FORK.md, 9)
 }
 
 func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFrom, secondsTo int64, padding string) (err error) {
@@ -76,7 +83,6 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 		return
 	}
 	if i.SecondsFrom > 0 || i.SecondsTo > 0 {
-		i.Lasts = make(map[int64][16]byte)
 		i.Tickets = make([][16]byte, 0, 1024)
 		i.Sessions = make(map[[16]byte]*ServerSession)
 		go func() {
@@ -87,19 +93,7 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 					i.RWLock.Unlock()
 					return
 				}
-				minute := time.Now().Unix() / 60
-				last := i.Lasts[minute]
-				delete(i.Lasts, minute)
-				delete(i.Lasts, minute-1) // for insurance
-				if last != [16]byte{} {
-					for j, ticket := range i.Tickets {
-						delete(i.Sessions, ticket)
-						if ticket == last {
-							i.Tickets = i.Tickets[j+1:]
-							break
-						}
-					}
-				}
+				i.reapLocked(time.Now()) // fork: by the time of each ticket (FORK.md, 9)
 				i.RWLock.Unlock()
 			}
 		}()
@@ -210,6 +204,10 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 		i.RWLock.RLock()
 		s := i.Sessions[[16]byte(ticket)]
 		i.RWLock.RUnlock()
+		replay := false
+		if s != nil { // fork: the key, within the budget, or the answer to an expired ticket (FORK.md, 9)
+			s, replay = i.addKey(s, [32]byte(nfsKey))
+		}
 		if s == nil {
 			noises := make([]byte, crypto.RandBetween(1279, 2279)) // matches 1-RTT's server hello length for "random", though it is not important, just for example
 			var err error
@@ -220,7 +218,7 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 			conn.Write(noises) // make client do new handshake
 			return nil, errors.New("expired ticket")
 		}
-		if _, loaded := s.NfsKeys.LoadOrStore([32]byte(nfsKey), true); loaded { // prevents bad client also
+		if replay { // prevents bad client also
 			return nil, errors.New("replay detected")
 		}
 		c.UnitedKey = append(s.PfsKey, nfsKey...) // the same nfsKey links the upload & download (prevents server -> client's another request)
@@ -276,11 +274,7 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 	}
 	copy(ticket[:], EncodeLength(int(seconds)))
 	if seconds > 0 {
-		i.RWLock.Lock()
-		i.Lasts[(time.Now().Unix()+max(i.SecondsFrom, i.SecondsTo))/60+2] = ticket
-		i.Tickets = append(i.Tickets, ticket)
-		i.Sessions[ticket] = &ServerSession{PfsKey: pfsKey}
-		i.RWLock.Unlock()
+		i.addSession(ticket, pfsKey) // fork: within the budget (FORK.md, 9)
 	}
 
 	pfsKeyExchangeLength := 1088 + 32 + 16

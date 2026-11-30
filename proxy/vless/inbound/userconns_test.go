@@ -35,10 +35,11 @@ import (
 // client does not read, then makes that write fail with a write deadline,
 // closes stalled and waits for the context: the client's send buffer is full
 // and no write is in flight, as after a burst from a remote that then went
-// idle.
+// idle. With inFlight set too, it leaves that write blocked.
 type testDispatcher struct {
 	hold       bool
 	stall      bool
+	inFlight   bool
 	stalled    chan struct{}
 	dispatched atomic.Int32
 }
@@ -70,8 +71,10 @@ func (d *testDispatcher) DispatchLink(ctx context.Context, _ net.Destination, li
 		for last := int64(-1); last != written.Load(); time.Sleep(100 * time.Millisecond) {
 			last = written.Load()
 		}
-		session.InboundFromContext(ctx).Conn.SetWriteDeadline(time.Now())
-		<-done
+		if !d.inFlight {
+			session.InboundFromContext(ctx).Conn.SetWriteDeadline(time.Now())
+			<-done
+		}
 		close(d.stalled)
 	}
 	if d.hold || d.stall {

@@ -1,6 +1,6 @@
 # What this fork carries
 
-The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the seven changes
+The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the nine changes
 below (branch `raycontrol/v26.11.9`; the first three were written on v26.10.31, branch `raycontrol/v26.10.31`, and
 moved onto v26.11.9 without a conflict), for the exits of raycontrol (`inner` and REALITY). Each is written to be
 rebased: new files where it could be, and in upstream's files only the narrow hooks listed here. A hook is marked
@@ -162,9 +162,19 @@ conntrack entries no limit counts, since conn-limit counts a connection only onc
   after; it then covers both handshakes, and is cleared as before once the request header is read. The window now
   holds the server's padding waits of VLESS Encryption too: that matters only with a handshake timeout of a few
   seconds or less, not with the default.
+- The deadline is the read's and the write's (`SetDeadline`), and both are cleared where upstream cleared the read's:
+  once the request header is read, and before a fallback. With the read's alone, a client that does not read held
+  the server's write of VLESS Encryption's hello (1-RTT) or of its noise (a 0-RTT ticket it does not know): over
+  XHTTP, by never opening the window of h2 (`SETTINGS_INITIAL_WINDOW_SIZE` 0), each stream for as long as the client
+  answered PINGs, and its place among those waiting for a UUID (§8) with it. Over RAW a socket's buffer takes those
+  writes, so nothing changes there in practice. A write that times out over TLS or REALITY leaves their connection
+  unusable, as it is about to be closed anyway.
 - Tests: `proxy/vless/inbound/deadline_test.go` (`go test ./proxy/vless/inbound/ -run
-  TestEncryptionHandshakeDeadline`): over raw TCP, unix, TLS and REALITY, a client that sends nothing is dropped at
-  the deadline; it hangs without the change. `transport/internet/reality/target_test.go`, `TestServerNameNotListed`:
+  TestEncryptionHandshakeDeadline`): over raw TCP, unix, TLS and REALITY (and XHTTP, §8), a client that sends nothing
+  is dropped at the deadline; it hangs without the change. `TestEncryptionHandshakeDeadlineWindow0`: over XHTTP, with
+  h2 spoken by hand, a client that gives the server no window and sends a 1-RTT hello, or a 0-RTT one with a ticket
+  the server never gave, has its stream reset at the deadline; it hangs with the read's deadline alone, and with the
+  write deadline of `splitConn` (§8) left out. `transport/internet/reality/target_test.go`, `TestServerNameNotListed`:
   the right keys with an SNI not in `serverNames` go to the target: §4 leaves that check as it was.
 - Upstream: the same change fits upstream as it is; until it takes it, keep the hook.
 
@@ -241,6 +251,196 @@ ML-DSA-65 signature with `mldsa65Seed`).
   edge of the window are accepted once; of sixteen copies at once, one. And the cache on a clock of the test's: the
   clock 100 s fast, the window's edges to the nanosecond, expiry and the memory it frees, overflow and its log line,
   concurrent calls, no cache without `maxTimeDiff`, a clone's shared.
+
+## 8. XHTTP: what a client past REALITY holds before its UUID
+
+Why: raycontrol's form A is XHTTP in `stream-one` over REALITY (raycontrol `docs/spec/xhttp-a-v1.md`). Every user of the
+service has REALITY's keys, so what a client past REALITY can hold before VLESS reads its UUID must be bounded as it is
+over RAW (§5): each stream of XHTTP is a VLESS connection of its own, and the streams of one connection cost the client
+no handshake.
+
+- **`stream-one` takes no request of another mode.** Upstream's server made a session for any request with a session id
+  before it refused the request of the wrong mode: the session lived 30 s after the `400` (a map entry, its upload
+  queue, two goroutines), and a GET with a session id was taken as the session's download, held until the client closed
+  it, since nothing wakes a read from the session's queue. Hook in `transport/internet/splithttp/hub.go`, `ServeHTTP`:
+  with `mode: "stream-one"`, a request with a session id or a seq is answered `400` before `upsertSession`. Other modes,
+  `auto` among them, are as upstream has them.
+- **A stream of `stream-one` has the deadlines of its stream.** `splitConn`'s deadlines did nothing, so §5's deadline
+  did not reach a stream of XHTTP: a client past REALITY that opened streams and sent nothing more held each until it
+  closed it. New: `transport/internet/splithttp/deadline.go`, the deadlines of a server's `stream-one` connection
+  through `http.ResponseController`: for h2 those of the stream (a read deadline fails the read of the request's body; a
+  write deadline resets the stream), for HTTP/1.1 the connection's, for h3 the QUIC stream's. They are set only until
+  `ServeHTTP` returns (a `ResponseWriter` is not to be used after; h2's would panic), and fail after. Hooks: in
+  `connection.go`, the `deadlines` field of `splitConn` and its three methods; in `hub.go`, `ServeHTTP` sets the field
+  for a request without a session. A stream of another mode reads its session's queue, which no deadline wakes: its
+  deadlines do nothing, as before. §5's deadline is the write's too: a stream whose client never opens h2's window is
+  reset when it passes.
+- **`serverIdleTimeout`: a connection without streams is closed.** The server's `http.Server` had no `IdleTimeout` and
+  `HTTP2Config` (`h2Params`) has none, so a connection of h2 that had no stream stayed open until the client closed it.
+  New setting `serverIdleTimeout` of `xhttpSettings` (seconds; `0`, the default, for none, as upstream; negative
+  refused): the `IdleTimeout` of the server's `http.Server`, for h2 and HTTP/1.1, not h3 (QUIC has its own,
+  `quicParams`). Hooks: `serverIdleTimeout = 31` in `transport/internet/splithttp/config.proto` (`config.pb.go`
+  generated, `go run ./infra/vprotogen/main.go -pwd .`); the field, its check and its copy in
+  `infra/conf/transport_method.go`, `SplitHTTPConfig`; one line in `hub.go`, `ListenXH`. The default stays `0`. A value
+  set should be above the 300 s `ConnIdleTimeout` of Xray's client (`common/net/net.go`), so that the idle client closes
+  first: at the same value the server's GOAWAY can meet a `stream-one` request the client just opened on a reused
+  connection, which it cannot retry (its body is a pipe). raycontrol's `xhttp-a-v1` §9 proposes 600 s.
+- **Closing a stream of `stream-one` does not wait for a write in flight.** `RemoveUser` (§1) closes a user's connection
+  over XHTTP by its `splitConn`, the stream. Its close took the lock that a write holds while h2 blocks it on the window
+  of a client that does not read: `RemoveUser` waited for that write, for good, and every `AddUser` and `RemoveUser` of
+  the inbound behind it. Hook in `hub.go`: `httpServerConn` gets `abort`, set for a request without a session; when its
+  `Close` finds the lock held, it first sets the stream's write deadline in the past (`deadline.go`, `abortWrite`),
+  which for h2 resets the stream and ends the write. A close with no write in flight is as before.
+- **Streams before their UUID: per connection and per source.** Upstream counted nothing: a client past REALITY could
+  open streams on one connection as fast as h2 lets it, each a VLESS connection and a VLESS Encryption handshake before
+  its UUID. New: `transport/internet/splithttp/preauth.go`. A request without a session, before its `200` and before it
+  is given to the inbound, takes
+  - a place among the streams of its connection that wait for their UUID: `serverPreAuthStreams`, 128 by default
+    (`http.Server.ConnContext` gives each connection its count; h3 has none);
+  - a token of its source's bucket: `serverPreAuthRate` a second, `serverPreAuthBurst` at most, 50 and 1000 by default,
+    by the address of `request.RemoteAddr` (the connection's, PROXY's when the listener takes it; never
+    `X-Forwarded-For`, which a client writes), an IPv4 address or an IPv6 /64. The buckets of a listener are kept in two
+    generations of 65,536 sources at most, turned when the newer is full or a generation old (a minute, or the time an
+    empty bucket takes to fill if longer). A source forgotten because its generation aged out has a full bucket, as it
+    would have had anyway. One forgotten because a generation filled up gets a full bucket it would not have had: a
+    client that cycles through more than 2 × 65,536 sources within a generation resets every bucket, its own among them,
+    and its key per /64 lets one IPv6 /48 hold 65,536 buckets. What bounds a source is its bucket: the streams it holds
+    before their UUID are at most what the bucket lets through within the handshake's deadline (§5; 1000 + 50 × 60 with
+    the defaults), and the sessions of VLESS Encryption they leave are bounded by its budget (§9). The limit of a
+    connection bounds a connection, not a total: nothing caps the connections of a source at Xray. There is no ceiling
+    per /48, nor one for the whole listener, yet: `xhttp-a-v1` §9 (item 1) leaves them an open question, not a decision.
+    A request without a source has no bucket, and keeps the limit of its connection: a unix socket without PROXY
+    (`internet.UnixConnWrapper` gives `0.0.0.0:0`), `@`, empty, an unspecified address. One bucket for all of them would
+    throttle every client behind them together; so, behind them, nothing bounds the total but the front: form A's front
+    gives PROXY.
+
+  Past either it is answered `429`, with the headers and padding of any response, and nothing else is done. Go's h2 ends
+  that response with its HEADERS and then resets the stream with `NO_ERROR`, as for any complete response whose request
+  is still open (RFC 9113 §8.1): neither `REFUSED_STREAM` nor `INTERNAL_ERROR`. The place is given back when VLESS has
+  found the user (`splitConn`'s `Authenticated`, which `Process` calls through an interface on the connection from
+  before VLESS Encryption) or when `ServeHTTP` returns, whichever is first; the token is not (a stream that
+  authenticates has done its handshake, and every user and leaked link has a UUID).
+
+  Settings of `xhttpSettings`, for the server: `serverPreAuthStreams`, `serverPreAuthRate`, `serverPreAuthBurst`; left
+  out, the default, raycontrol's starting numbers (`xhttp-a-v1` §9); `0` turns the limit off (the bucket, for either of
+  its two); negative refused. In the protobuf (fields 32 to 34) `0` is the default and a negative number off. **Behind a
+  proxy that does not speak PROXY** (an HTTP reverse proxy, a CDN: form B later), every client has the proxy's address
+  and shares its connections, so the bucket and the limit of a connection count all of them together: turn them off or
+  scale them there. Form A is behind raycontrol's front, which gives PROXY v2 over a unix socket.
+
+  `serverPreAuthExempt`: prefixes (CIDR) or addresses whose sources have a bucket of their own numbers,
+  `serverPreAuthExemptRate` a second and `serverPreAuthExemptBurst` at most. Left out, each is ten times the others'
+  number as it stands, 500 and 10,000 with theirs left out: the others' bucket off, the relays' is off too, so that no
+  relay is limited where no one else is. Set, they hold whatever the others'. `0` turns their bucket off, an operator's
+  choice; negative is refused; fields 36 and 37, `0` the default and negative off. Their bucket is by source as any
+  other (a relay's address), in a table of its own: a relay's address holds at most what it lets through within the
+  handshake's deadline, some 10,000 + 500 × 60 ≈ 40,000 streams before their UUID with the defaults. The limit of a
+  connection still holds for them. On a raycontrol exit a relay masquerades its clients (raycontrol `relay-v1` §2), so
+  all of them have the relay's address, which `conn-limit-v1` exempts from its limits of an address on purpose: the
+  others' bucket would give all users of a relay one 50 a second. None at all would leave a relay's address unlimited,
+  as nothing else counts its connections at Xray: some 50 connections a second × 128 streams, recycled within the
+  handshake's deadline. raycontrol is to render its relays' addresses here (`xhttp-a-v1` §3.1, §9). The list is checked
+  when the config is built (`splithttp.ParsePreAuthExempt`) and when the listener starts, whatever buckets are on: a
+  name or a bad prefix is refused; an IPv4 prefix mapped to IPv6 is taken as IPv4. Field 35 of the protobuf.
+
+  Hooks: in `hub.go`, the `buckets` field of `requestHandler` (made in `ListenXH`), `ConnContext` of the server, the
+  check at the top of the branch that gives a stream to the inbound (for a request without a session) and
+  `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in `config.proto` (`config.pb.go` generated),
+  the six fields; in `infra/conf/transport_method.go`, their JSON and checks; in `proxy/vless/inbound/inbound.go`,
+  `Process`, the call once the user is found. Not for other uses of XHTTP: an inbound other than VLESS never says
+  `Authenticated`, so over XHTTP its streams of `stream-one` count for their life (128 at once on a connection by
+  default, where Go's h2 takes 250), and every new one takes a token; a stream-down GET of the other modes is not
+  limited.
+- **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead of
+  a panic at each session the server makes (the session's channel is made with that length).
+
+### Tests
+
+`go test -race ./transport/internet/splithttp/ -run 'StreamOne|ServerIdle|REALITY|PreAuth'`, `go test -race
+./proxy/vless/inbound/`, `go test ./infra/conf/ -run TestXHTTP`
+
+- `streamone_test.go`: POST and GET with a session id, with a seq and without: `400`, no session, no goroutine, nothing
+  given to the inbound; a request of `stream-one` is taken. It fails without the hook.
+- `splithttp/deadline_test.go`: over h2c, a read deadline ends the read, a cleared one does not; once the stream is
+  over, the deadlines fail (without that guard, h2 panics).
+- `proxy/vless/inbound/xhttp_test.go`: XHTTP in `stream-one` over REALITY as one of the transports of §1's and §5's
+  tests (`testTransports`), its client a stream of h2 over REALITY (the only test of the package with REALITY under
+  XHTTP; upstream's `splithttp_test.go` has none):
+  - `deadline_test.go`: a client past REALITY that opens a stream and sends nothing is dropped at the deadline, its
+    stream closed. It hangs without the deadlines.
+  - `userconns_transport_test.go`: `RemoveUser` closes the user's streams, in each mode of VLESS Encryption, and not
+    another user's; with a client that does not read, it does not wait, both once the stalled write has failed and while
+    it is in flight. The last hangs without `abort`.
+  - `TestXHTTPPreAuthStreams`: on one connection, two streams of a user, then 130 silent ones: 128 taken, 2 `429`.
+    Without the call in `Process`, 126 are taken. `preauth_test.go`: `Process` calls `Authenticated` once the user is
+    found, not for an unknown UUID.
+- `splithttp/preauth_test.go`: over h2c, 133 silent streams on one connection, 128 taken and 5 answered `429` with the
+  padding; another connection has its own 128; `Authenticated` (twice is once) and a stream that ends give the place
+  back. On a clock of the test's, a source's bucket: 1000 taken then `429`, by address not port, IPv4 mapped or not,
+  IPv6 by /64, `X-Forwarded-For` ignored even when trusted, 50 more a second, full after an hour; no bucket for `@`,
+  empty, `0.0.0.0:0`, `[::]:0`; the two generations, their bound, a source forgotten (that check fails without the
+  turns). Without the check, all are taken. The settings: smaller numbers, each turned off, the generation of a slow
+  bucket. Over a unix socket with PROXY v2, two sources have their own buckets and two connections of one source share
+  one; without PROXY, no bucket. With a raw framer, the `429`: HEADERS that end the stream, then `RST_STREAM`
+  `NO_ERROR`. `infra/conf/xhttp_fork_test.go`: the three settings, left out, set, `0`, in `extra`, negative.
+  `TestPreAuthExempt`: an exempt source, by default, takes 10,000 streams, more than another's 1000, and no more (with
+  its bucket taken out of the code, it takes all); left out, its numbers follow the others': with their rate or burst
+  off they are off together and it takes all 10,010, set they hold (5), and with the others' at 1 a second and 2 they
+  are 10 and 20 (with fixed defaults, it takes 10,000 of 10,010 with the others off); with smaller numbers, by address,
+  IPv4 mapped or not, IPv6 by /64, and its rate; with its bucket off, all; the limit of a connection holds; a name in
+  the list is refused even with every bucket off (taken without the check, as before this). In `infra/conf`: the list
+  normalized, in `extra` too, bad entries refused; the two numbers left out, set, `0`, negative, and left out with the
+  others' rate off and burst 300 (0 and 3000), or with the others' rate off and their own rate 7 (7 and 10,000).
+- `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
+  in `auto` (which picks `stream-one` over REALITY).
+- `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a
+  second; without it, it is open after three. `infra/conf/xhttp_fork_test.go`: the setting, in `extra` too, and a
+  negative one refused; a negative `scMaxBufferedPosts` refused, in `extra` too (taken without the check).
+
+Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
+TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this
+section's changes.
+
+## 9. VLESS Encryption: the sessions of tickets have a budget
+
+Why: each 1-RTT handshake of VLESS Encryption puts a session in its instance's table for its ticket (with `600s`, kept
+300 to 600 s and then up to 3 min more for the reaper), and each 0-RTT handshake a key into the session of its ticket,
+both before the UUID is read. Nothing bounded the table nor the keys of a session: a client past REALITY (or TLS) could
+fill the memory of the process with handshakes alone. Over RAW the price of REALITY and the limit of new connections of
+an address slow that; over XHTTP (§8) the streams of a connection cost no REALITY handshake.
+
+- New: `proxy/vless/encryption/sessions.go`. An instance (a VLESS inbound with `decryption`) counts entries: a session
+  is one, each of its 0-RTT keys one more.
+  - A session takes 1024 keys (`maxSessionKeys`); the 1025th 0-RTT handshake on its ticket gets the answer to an expired
+    ticket (noise), the client makes a new session with 1-RTT, and the refused key is not kept.
+  - Past 65,536 entries (`sessionBudget`) the oldest sessions are evicted with their keys, from the front of `Tickets`
+    (in the order of issue). The count is one atomic of the instance and one in each session, so an eviction is O(1) on
+    average: each frees one entry at least. A client whose session was evicted gets the answer to an expired ticket on
+    its next 0-RTT and makes a new one: one 1-RTT handshake more, not a refusal.
+  - The reaper takes sessions by the time of their ticket: from the front of `Tickets`, those issued more than the
+    longest life of a ticket (`max(SecondsFrom, SecondsTo)`) and 2 min ago (`reapAfter`), skipping tickets whose session
+    is gone. Upstream's noted one ticket a minute in `Lasts` and took the sessions up to it; with that one evicted, it
+    would have taken them all. `Lasts` is gone.
+  - A 0-RTT handshake finds its session under the read lock and stores its key after: an eviction or the reaper can come
+    between. They mark the session `evicted` under the write lock, and a key for a session so marked is not counted, nor
+    kept; the handshake gets the answer to an expired ticket. Keys are counted under the read lock, so an eviction never
+    misses one.
+- Hooks in `proxy/vless/encryption/server.go`: the fields `issued`, `keys` and `evicted` of `ServerSession` and
+  `entries` of `ServerInstance`; `Lasts` removed; the reaper's body is `reapLocked`; in the 0-RTT path, `LoadOrStore` is
+  `addKey`, whose refusal takes the path of an expired ticket; in the 1-RTT path, the insertion is `addSession`.
+- The numbers are raycontrol's starting ones (`xhttp-a-v1` §9), constants in `sessions.go`: at an estimated 250 bytes an
+  entry, 16 MiB at most an instance. They hold for every transport, RAW too: an inbound whose clients hold more than
+  65,536 sessions and keys within a ticket's life sees more 1-RTT handshakes than before.
+- Tests: `proxy/vless/encryption/sessions_test.go` (`go test -race ./proxy/vless/encryption/`), handshakes of the fork's
+  client and server over a pipe in memory: 70,000 sessions added as the 1-RTT handshake adds them (as many real
+  handshakes take some 15 s) leave 65,536 entries, the oldest gone, and the client whose session was evicted gets the
+  answer to an expired ticket on 0-RTT, then makes a session with 1-RTT (eviction off: 70,002 entries); 1024 0-RTT
+  handshakes on a ticket pass, the 1025th gets the answer to an expired ticket (without the cap it passes), then 1-RTT
+  does, and a key seen is a replay; on a clock of the test's, with the three oldest sessions evicted, the last of them
+  the one upstream noted for the minute, the reaper at that minute leaves the others (upstream's takes them all), and
+  takes them at their time to the second; a session evicted by a hook between the lookup and the key: the handshake gets
+  the answer to an expired ticket and the count does not grow (without the mark it passes); handshakes at once on shared
+  tickets with evictions keep the count equal to the table.
 
 ## Who pins it
 

@@ -190,8 +190,23 @@ type Config struct {
 	SessionIDTable       string                 `protobuf:"bytes,28,opt,name=sessionIDTable,proto3" json:"sessionIDTable,omitempty"`
 	SessionIDLength      *RangeConfig           `protobuf:"bytes,29,opt,name=sessionIDLength,proto3" json:"sessionIDLength,omitempty"`
 	H2Params             []byte                 `protobuf:"bytes,30,opt,name=h2Params,proto3" json:"h2Params,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// fork: seconds a connection of h1 or h2 may stay without a request before the server closes it; 0 for none
+	// (FORK.md, 8).
+	ServerIdleTimeout int32 `protobuf:"varint,31,opt,name=serverIdleTimeout,proto3" json:"serverIdleTimeout,omitempty"`
+	// fork: the streams of stream-one before their UUID: at once on a connection, and the bucket of a source (a
+	// second's tokens, and at most); 0 for the default, negative for none (FORK.md, 8).
+	ServerPreAuthStreams int32 `protobuf:"varint,32,opt,name=serverPreAuthStreams,proto3" json:"serverPreAuthStreams,omitempty"`
+	ServerPreAuthRate    int32 `protobuf:"varint,33,opt,name=serverPreAuthRate,proto3" json:"serverPreAuthRate,omitempty"`
+	ServerPreAuthBurst   int32 `protobuf:"varint,34,opt,name=serverPreAuthBurst,proto3" json:"serverPreAuthBurst,omitempty"`
+	// fork: sources in these prefixes (CIDR) have a bucket of their own numbers: relays, whose clients all have the
+	// relay's address (FORK.md, 8).
+	ServerPreAuthExempt []string `protobuf:"bytes,35,rep,name=serverPreAuthExempt,proto3" json:"serverPreAuthExempt,omitempty"`
+	// fork: the bucket of a source in serverPreAuthExempt; 0 for the default, ten times the others' (off with
+	// theirs), negative for none (FORK.md, 8).
+	ServerPreAuthExemptRate  int32 `protobuf:"varint,36,opt,name=serverPreAuthExemptRate,proto3" json:"serverPreAuthExemptRate,omitempty"`
+	ServerPreAuthExemptBurst int32 `protobuf:"varint,37,opt,name=serverPreAuthExemptBurst,proto3" json:"serverPreAuthExemptBurst,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *Config) Reset() {
@@ -434,6 +449,55 @@ func (x *Config) GetH2Params() []byte {
 	return nil
 }
 
+func (x *Config) GetServerIdleTimeout() int32 {
+	if x != nil {
+		return x.ServerIdleTimeout
+	}
+	return 0
+}
+
+func (x *Config) GetServerPreAuthStreams() int32 {
+	if x != nil {
+		return x.ServerPreAuthStreams
+	}
+	return 0
+}
+
+func (x *Config) GetServerPreAuthRate() int32 {
+	if x != nil {
+		return x.ServerPreAuthRate
+	}
+	return 0
+}
+
+func (x *Config) GetServerPreAuthBurst() int32 {
+	if x != nil {
+		return x.ServerPreAuthBurst
+	}
+	return 0
+}
+
+func (x *Config) GetServerPreAuthExempt() []string {
+	if x != nil {
+		return x.ServerPreAuthExempt
+	}
+	return nil
+}
+
+func (x *Config) GetServerPreAuthExemptRate() int32 {
+	if x != nil {
+		return x.ServerPreAuthExemptRate
+	}
+	return 0
+}
+
+func (x *Config) GetServerPreAuthExemptBurst() int32 {
+	if x != nil {
+		return x.ServerPreAuthExemptBurst
+	}
+	return 0
+}
+
 var File_transport_internet_splithttp_config_proto protoreflect.FileDescriptor
 
 const file_transport_internet_splithttp_config_proto_rawDesc = "" +
@@ -449,7 +513,7 @@ const file_transport_internet_splithttp_config_proto_rawDesc = "" +
 	"\x0ecMaxReuseTimes\x18\x03 \x01(\v2..xray.transport.internet.splithttp.RangeConfigR\x0ecMaxReuseTimes\x12Z\n" +
 	"\x10hMaxRequestTimes\x18\x04 \x01(\v2..xray.transport.internet.splithttp.RangeConfigR\x10hMaxRequestTimes\x12Z\n" +
 	"\x10hMaxReusableSecs\x18\x05 \x01(\v2..xray.transport.internet.splithttp.RangeConfigR\x10hMaxReusableSecs\x12*\n" +
-	"\x10hKeepAlivePeriod\x18\x06 \x01(\x03R\x10hKeepAlivePeriod\"\xe8\f\n" +
+	"\x10hKeepAlivePeriod\x18\x06 \x01(\x03R\x10hKeepAlivePeriod\"\xd0\x0f\n" +
 	"\x06Config\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
@@ -481,7 +545,14 @@ const file_transport_internet_splithttp_config_proto_rawDesc = "" +
 	"\x14serverMaxHeaderBytes\x18\x1b \x01(\x05R\x14serverMaxHeaderBytes\x12&\n" +
 	"\x0esessionIDTable\x18\x1c \x01(\tR\x0esessionIDTable\x12X\n" +
 	"\x0fsessionIDLength\x18\x1d \x01(\v2..xray.transport.internet.splithttp.RangeConfigR\x0fsessionIDLength\x12\x1a\n" +
-	"\bh2Params\x18\x1e \x01(\fR\bh2Params\x1a:\n" +
+	"\bh2Params\x18\x1e \x01(\fR\bh2Params\x12,\n" +
+	"\x11serverIdleTimeout\x18\x1f \x01(\x05R\x11serverIdleTimeout\x122\n" +
+	"\x14serverPreAuthStreams\x18  \x01(\x05R\x14serverPreAuthStreams\x12,\n" +
+	"\x11serverPreAuthRate\x18! \x01(\x05R\x11serverPreAuthRate\x12.\n" +
+	"\x12serverPreAuthBurst\x18\" \x01(\x05R\x12serverPreAuthBurst\x120\n" +
+	"\x13serverPreAuthExempt\x18# \x03(\tR\x13serverPreAuthExempt\x128\n" +
+	"\x17serverPreAuthExemptRate\x18$ \x01(\x05R\x17serverPreAuthExemptRate\x12:\n" +
+	"\x18serverPreAuthExemptBurst\x18% \x01(\x05R\x18serverPreAuthExemptBurst\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x85\x01\n" +
