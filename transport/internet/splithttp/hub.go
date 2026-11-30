@@ -401,6 +401,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		} else { // fork: the stream's deadlines, the handshake's among them (FORK.md, 8)
 			conn.deadlines = newStreamDeadlines(writer)
 			defer conn.deadlines.end()
+			httpSC.abort = conn.deadlines.abortWrite
 		}
 
 		h.ln.addConn(stat.Connection(&conn))
@@ -423,6 +424,7 @@ type httpServerConn struct {
 	*done.Instance
 	io.Reader // no need to Close request.Body
 	http.ResponseWriter
+	abort func() // fork: ends a write in flight; nil but in stream-one (FORK.md, 8)
 }
 
 func (c *httpServerConn) Write(b []byte) (int, error) {
@@ -439,7 +441,14 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
 }
 
 func (c *httpServerConn) Close() error {
-	c.Lock()
+	// fork: a write in flight is ended, not waited for: to a client that does not read, it waited for good,
+	// and RemoveUser with it (FORK.md, 8).
+	if c.abort == nil {
+		c.Lock()
+	} else if !c.TryLock() {
+		c.abort()
+		c.Lock()
+	}
 	defer c.Unlock()
 	return c.Instance.Close()
 }

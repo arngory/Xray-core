@@ -274,21 +274,35 @@ the client no handshake.
   should be above the 300 s `ConnIdleTimeout` of Xray's client (`common/net/net.go`), so that the idle client closes
   first: at the same value the server's GOAWAY can meet a `stream-one` request the client just opened on a reused
   connection, which it cannot retry (its body is a pipe). raycontrol's `xhttp-a-v1` §9 proposes 600 s.
+- **Closing a stream of `stream-one` does not wait for a write in flight.** `RemoveUser` (§1) closes a user's
+  connection over XHTTP by its `splitConn`, the stream. Its close took the lock that a write holds while h2 blocks it
+  on the window of a client that does not read: `RemoveUser` waited for that write, for good, and every `AddUser` and
+  `RemoveUser` of the inbound behind it. Hook in `hub.go`: `httpServerConn` gets `abort`, set for a request without a
+  session; when its `Close` finds the lock held, it first sets the stream's write deadline in the past
+  (`deadline.go`, `abortWrite`), which for h2 resets the stream and ends the write. A close with no write in flight
+  is as before.
 - **A negative `scMaxBufferedPosts` is refused** when the config is built (`infra/conf/transport_method.go`), instead
   of a panic at each session the server makes (the session's channel is made with that length).
 
 ### Tests
 
-`go test -race ./transport/internet/splithttp/ -run 'StreamOne|ServerIdle'`, `go test -race ./proxy/vless/inbound/ -run
-TestEncryptionHandshakeDeadline`, `go test ./infra/conf/ -run TestXHTTP`
+`go test -race ./transport/internet/splithttp/ -run 'StreamOne|ServerIdle|REALITY'`, `go test -race ./proxy/vless/inbound/`,
+`go test ./infra/conf/ -run TestXHTTP`
 
 - `streamone_test.go`: POST and GET with a session id, with a seq and without: `400`, no session, no goroutine, nothing
   given to the inbound; a request of `stream-one` is taken. It fails without the hook.
 - `splithttp/deadline_test.go`: over h2c, a read deadline ends the read, a cleared one does not; once the stream is
   over, the deadlines fail (without that guard, h2 panics).
-- `proxy/vless/inbound/deadline_test.go`: §5's test over XHTTP in `stream-one` over REALITY too
-  (`xhttp_test.go`): a client past REALITY that opens a stream and sends nothing is dropped at the deadline, its
-  stream closed. It hangs without the hooks.
+- `proxy/vless/inbound/xhttp_test.go`: XHTTP in `stream-one` over REALITY as one of the transports of §1's and §5's
+  tests (`testTransports`), its client a stream of h2 over REALITY (the only test of the package with REALITY under
+  XHTTP; upstream's `splithttp_test.go` has none):
+  - `deadline_test.go`: a client past REALITY that opens a stream and sends nothing is dropped at the deadline, its
+    stream closed. It hangs without the deadlines.
+  - `userconns_transport_test.go`: `RemoveUser` closes the user's streams, in each mode of VLESS Encryption, and
+    not another user's; with a client that does not read, it does not wait, both once the stalled write has failed
+    and while it is in flight. The last hangs without `abort`.
+- `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the
+  client in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a
   second; without it, it is open after three. `infra/conf/xhttp_fork_test.go`: the setting, in `extra` too, and a
   negative one refused; a negative `scMaxBufferedPosts` refused, in `extra` too (taken without the check).

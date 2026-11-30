@@ -46,3 +46,8 @@ func (d *streamDeadlines) end() {
 	d.rc = nil
 	d.mu.Unlock()
 }
+
+// abortWrite ends a write in flight: for h2, it resets the stream.
+func (d *streamDeadlines) abortWrite() {
+	d.set(time.Unix(1, 0), false, true)
+}

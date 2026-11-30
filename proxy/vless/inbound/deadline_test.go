@@ -27,7 +27,7 @@ func (m shortHandshake) ForLevel(level uint32) policy.Session {
 // dropped at the handshake's deadline: over XHTTP, its stream.
 func TestEncryptionHandshakeDeadline(t *testing.T) {
 	const timeout = 300 * time.Millisecond
-	for _, tr := range append(testTransports(t), xhttpTransport(t)) {
+	for _, tr := range testTransports(t) {
 		t.Run(tr.name, func(t *testing.T) {
 			h := newHandler(newValidator(t, newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")))
 			h.policyManager = shortHandshake{timeout: timeout}

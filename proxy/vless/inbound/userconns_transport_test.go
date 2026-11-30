@@ -76,6 +76,7 @@ func testTransports(t *testing.T) []testTransport {
 			},
 			raw: "*net.TCPConn",
 		},
+		xhttpTransport(t), // fork (FORK.md, 8)
 	}
 }
 
@@ -252,47 +253,57 @@ func TestRemoveUserClosesEncryptedConnections(t *testing.T) {
 // TestRemoveUserDoesNotWaitForStalledClient removes a user whose client stopped
 // reading, so the server's send buffer is full. Closing the TLS or REALITY
 // connection would try to send close_notify into that buffer, for up to 5 s
-// over REALITY; RemoveUser must not wait for that.
+// over REALITY; RemoveUser must not wait for that. In flight: a write to the
+// client is blocked when RemoveUser comes, which over XHTTP holds the lock of
+// its stream.
 func TestRemoveUserDoesNotWaitForStalledClient(t *testing.T) {
 	for _, tr := range testTransports(t) {
-		t.Run(tr.name+"/native", func(t *testing.T) {
-			u := newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")
-			h := newHandler(newValidator(t, u))
-			var client *encryption.ClientInstance
-			h.decryption, client = newEncryption(t, 0)
-			d := &testDispatcher{stall: true, stalled: make(chan struct{})}
-			ln := tr.listen(t)
-			results := serveOn(t, h, d, ln, func(c gonet.Conn) (gonet.Conn, error) {
-				c.(interface{ SetWriteBuffer(int) error }).SetWriteBuffer(64 << 10)
-				if tr.server == nil {
-					return c, nil
+		for _, inFlight := range []bool{false, true} {
+			name := tr.name + "/native"
+			if inFlight {
+				name += "/in-flight"
+			}
+			t.Run(name, func(t *testing.T) {
+				u := newUser(t, "u5", "a06fe789-5ab1-480b-8124-ae4599801ff3")
+				h := newHandler(newValidator(t, u))
+				var client *encryption.ClientInstance
+				h.decryption, client = newEncryption(t, 0)
+				d := &testDispatcher{stall: true, inFlight: inFlight, stalled: make(chan struct{})}
+				ln := tr.listen(t)
+				results := serveOn(t, h, d, ln, func(c gonet.Conn) (gonet.Conn, error) {
+					if c, ok := c.(interface{ SetWriteBuffer(int) error }); ok { // over XHTTP, h2's window
+						c.SetWriteBuffer(64 << 10)
+					}
+					if tr.server == nil {
+						return c, nil
+					}
+					return tr.server(c)
+				})
+
+				conn, err := dialWith(tr.dialer(ln, client, 64<<10), u) // never reads
+				if err != nil {
+					t.Fatal(err)
 				}
-				return tr.server(c)
+				defer conn.Close()
+				select {
+				case <-d.stalled:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the send buffer did not fill up")
+				}
+
+				start := time.Now()
+				if err := h.RemoveUser(context.Background(), "u5"); err != nil {
+					t.Fatal(err)
+				}
+				if took := time.Since(start); took > 100*time.Millisecond {
+					t.Fatal("RemoveUser took ", took)
+				} else {
+					t.Log("RemoveUser took ", took)
+				}
+				waitResults(t, results, 1, time.Second)
+				checkTracked(t, h, 0, 0)
 			})
-
-			conn, err := dialWith(tr.dialer(ln, client, 64<<10), u) // never reads
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			select {
-			case <-d.stalled:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the send buffer did not fill up")
-			}
-
-			start := time.Now()
-			if err := h.RemoveUser(context.Background(), "u5"); err != nil {
-				t.Fatal(err)
-			}
-			if took := time.Since(start); took > 100*time.Millisecond {
-				t.Fatal("RemoveUser took ", took)
-			} else {
-				t.Log("RemoveUser took ", took)
-			}
-			waitResults(t, results, 1, time.Second)
-			checkTracked(t, h, 0, 0)
-		})
+		}
 	}
 }
 
