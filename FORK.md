@@ -304,12 +304,15 @@ no handshake.
     empty bucket takes to fill if longer). A source forgotten because its generation aged out has a full bucket, as it
     would have had anyway. One forgotten because a generation filled up gets a full bucket it would not have had: a
     client that cycles through more than 2 × 65,536 sources within a generation resets every bucket, its own among them,
-    and its key per /64 lets one IPv6 /48 hold 65,536 buckets. There is no ceiling per /48, nor one for the whole
-    listener, yet (`xhttp-a-v1` §9 leaves the share of the table per /64 to a later refinement); the per-connection
-    limit and the budget of VLESS Encryption (§9) bound what such a client holds. A request without a source has no
-    bucket, and keeps the limit of its connection: a unix socket without PROXY (`internet.UnixConnWrapper` gives
-    `0.0.0.0:0`), `@`, empty, an unspecified address. One bucket for all of them would throttle every client behind them
-    together.
+    and its key per /64 lets one IPv6 /48 hold 65,536 buckets. What bounds a source is its bucket: the streams it holds
+    before their UUID are at most what the bucket lets through within the handshake's deadline (§5; 1000 + 50 × 60 with
+    the defaults), and the sessions of VLESS Encryption they leave are bounded by its budget (§9). The limit of a
+    connection bounds a connection, not a total: nothing caps the connections of a source at Xray. There is no ceiling
+    per /48, nor one for the whole listener, yet: `xhttp-a-v1` §9 (item 1) leaves them an open question, not a decision.
+    A request without a source has no bucket, and keeps the limit of its connection: a unix socket without PROXY
+    (`internet.UnixConnWrapper` gives `0.0.0.0:0`), `@`, empty, an unspecified address. One bucket for all of them would
+    throttle every client behind them together; so, behind them, nothing bounds the total but the front: form A's front
+    gives PROXY.
 
   Past either it is answered `429`, with the headers and padding of any response, and nothing else is done. Go's h2 ends
   that response with its HEADERS and then resets the stream with `NO_ERROR`, as for any complete response whose request
