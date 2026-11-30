@@ -254,6 +254,8 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
 		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
+		pick := familyPickFromContext(ctx) // fork: the connection limits (family.go)
+		ips = pick.steer(ips)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
 			if sockopt.DomainStrategy.ForceIP() {
@@ -261,6 +263,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			}
 		} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {
 			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
+			pick.picked(dest.Address) // fork
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else {
 			return TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())

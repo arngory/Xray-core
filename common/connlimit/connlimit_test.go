@@ -280,6 +280,10 @@ func TestChargeable(t *testing.T) {
 	if !IsEPERM(dialErr(syscall.EPERM)) || IsEPERM(dialErr(syscall.EACCES)) || IsEPERM(nil) {
 		t.Error("IsEPERM is EPERM alone")
 	}
+	if !Unreachable(dialErr(syscall.ENETUNREACH)) || !Unreachable(dialErr(syscall.EHOSTUNREACH)) ||
+		Unreachable(dialErr(syscall.ECONNREFUSED)) || Unreachable(dialErr(syscall.EPERM)) || Unreachable(nil) {
+		t.Error("Unreachable is ENETUNREACH and EHOSTUNREACH alone")
+	}
 	for _, err := range []error{io.EOF, io.ErrClosedPipe, context.Canceled} {
 		if errors.Is(ErrLimit, err) {
 			t.Error("ErrLimit is ", err, ": an outbound would take it for a normal end")

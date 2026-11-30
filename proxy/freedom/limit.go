@@ -2,6 +2,8 @@ package freedom
 
 import (
 	"context"
+	goerrors "errors"
+	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/common/connlimit"
@@ -30,6 +32,11 @@ type limitLease struct {
 	// worth another dial, or there was no token for it.
 	dials int
 	final bool
+	// pick is the dialer's pick of a name's address, and the family the
+	// next dials pass over; noRoute, by net.AddressFamily (IPv4, IPv6), the
+	// families a dial found with no route (ENETUNREACH).
+	pick    internet.FamilyPick
+	noRoute [2]bool
 }
 
 // limit takes the connection's place among its user's TCP connections or
@@ -94,8 +101,8 @@ func (l *limitLease) retry(upstream retry.Strategy) retry.Strategy {
 // On implements retry.Strategy as upstream's ExponentialBackoff(5, 100)
 // does, five attempts with no pause before the second and 100 ms more
 // before each next one, but: no attempt follows an error that is final
-// (connlimit.Final) or a refused token, and the pause ends with the
-// context.
+// (connlimit.Final; not when the dials of a name go on to its other
+// family: steer) or a refused token, and the pause ends with the context.
 func (l *limitLease) On(method func() error) error {
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
@@ -133,13 +140,16 @@ func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conn
 			return nil, connlimit.ErrLimit
 		}
 		l.dials++
+		l.pick.Picked = nil
+		ctx = internet.ContextWithFamilyPick(ctx, &l.pick)
 	}
 	conn, err := d.Dialer.Dial(ctx, dest)
 	if err != nil {
 		if l.tcp != nil {
 			l.tcp.Failed(err)
 		}
-		l.final = connlimit.Final(err)
+		steered := l.steer(err)
+		l.final = connlimit.Final(err) && !steered
 		return conn, err
 	}
 	if l.udp != nil {
@@ -156,6 +166,29 @@ func (d *limitDialer) Dial(ctx context.Context, dest net.Destination) (stat.Conn
 		}
 	}
 	return conn, nil
+}
+
+// steer takes the error of a TCP dial of a name with addresses of both
+// families (DialSystem picks one at random): when the node could not reach
+// the one picked (ENETUNREACH, EHOSTUNREACH), the next dials go to the
+// other family, unless that one has no route; true when they do. The dial
+// to the other family is the next attempt's, for a token of its own, to one
+// address: a dead family costs a dial more, and never more SYNs a token
+// (which is why happyEyeballs, conn-limit-v1 §10.2 item 9, is not used).
+func (l *limitLease) steer(err error) bool {
+	p := &l.pick
+	if p.Picked == nil || !p.Both || !connlimit.Unreachable(err) {
+		return false
+	}
+	family := p.Picked.Family()
+	if goerrors.Is(err, syscall.ENETUNREACH) {
+		l.noRoute[family] = true
+	}
+	if l.noRoute[1-family] {
+		return false
+	}
+	p.Dead = p.Picked
+	return true
 }
 
 // limitPacketConn is a UDP session's socket: PacketWriter and PacketReader
