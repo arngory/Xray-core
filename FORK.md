@@ -332,23 +332,25 @@ no handshake.
     (`http.Server.ConnContext` gives each connection its count; h3 has none);
   - a place among those of its listener, from all its connections and sources, exempt ones and those without a source
     among them: `serverPreAuthCeiling`, 2048 by default, h3 too. The limits of a connection and of a source bound
-    neither the connections nor the sources: within form A's handshake deadline (10 s, `xhttp-a-v1` §9), a source
-    holds up to some 1,500 streams before their UUID and a relay's address some 15,000, and a few of them add up past
-    what a node of 512 MiB has. Measured, a stream before its UUID holds 34 to 54 KiB of the server (below), so the
-    default is some 70 to 110 MiB. **The default suits a node from about 1 GiB.** On one of 512 MiB it is more than
-    the Xray unit's whole Go limit (memory-v1: `MemoryMax` 134.4 MiB, Go limit 102.9 MiB), before any authenticated
-    connection: there `serverPreAuthCeiling` must be set from the memory budget. raycontrol renders it from memory-v1,
-    a share of the Go limit over the cost of a stream (the worst case, below); 2048 stays the default for the fork's
-    own users. Past it, every new stream is refused, for everyone, until one leaves;
+    neither the connections nor the sources: within form A's handshake deadline (10 s, `xhttp-a-v1` §9), a source holds
+    up to some 1,500 streams before their UUID and a relay's address some 15,000, and a few of them add up past what a
+    node of 512 MiB has. Measured, a stream before its UUID holds 34 to 54 KiB of the server (below), so the default is
+    some 70 to 110 MiB. **The default suits a node from about 1 GiB.** On one of 512 MiB it is more than the Xray unit's
+    whole Go limit (memory-v1: `MemoryMax` 134.4 MiB, Go limit 102.9 MiB), before any authenticated connection: there
+    `serverPreAuthCeiling` must be set from the memory budget. raycontrol is to render it from its memory budget
+    (`xhttp-a-v1` §9; not done yet), a share of the Go limit over the cost of a stream (the worst case, below); 2048
+    stays the default for the fork's own users. Past it, every new stream is refused, for everyone, until one leaves;
   - a place among those of its source, by the bucket's key (an IPv4 address, an IPv6 /64): a quarter of the ceiling,
     half for a source in `serverPreAuthExempt`, at least 1 (512 and 1024 with the default), so that no one source holds
-    the listener: before it, two normal sources at their buckets filled 2048, and one relay's address alone. Not in
-    the bucket's tables, whose generations forget sources and would take a live count with them: a map of its own,
-    an entry for each source that has a stream waiting, gone at 0. It is taken after the ceiling's place, so it holds
-    no more sources than the ceiling streams, and 65,536 at most whatever the ceiling is: a source new to a full map is
-    over its share, `429`. None without a source, none with the ceiling off. What it does not stop: four sources at
-    their share fill the ceiling (two relays), and four /64s are one IPv6 /48 or less; many sources, as many /64s, fill
-    it still. That is the trade of the ceiling, the listener's availability for the process's memory;
+    the listener: before it, two normal sources at their buckets filled 2048, and one relay's address alone. Not in the
+    bucket's tables, whose generations forget sources and would take a live count with them: a map of its own, an entry
+    for each source that has a stream waiting, gone at 0; two, as the buckets have two tables, one for the exempt
+    sources and one for the others, so that a relay's IPv6 address and the others of its /64 do not count together under
+    two shares. It is taken after the ceiling's place, so it holds no more sources than the ceiling streams, and 65,536
+    at most whatever the ceiling is: a source new to a full map is over its share, `429`. None without a source, none
+    with the ceiling off. What it does not stop: four sources at their share fill the ceiling (two relays), and four
+    /64s are one IPv6 /48 or less; many sources, as many /64s, fill it still. That is the trade of the ceiling, the
+    listener's availability for the process's memory;
   - a token of its source's bucket: `serverPreAuthRate` a second, `serverPreAuthBurst` at most, 50 and 1000 by default,
     by the address of `request.RemoteAddr` (the connection's, PROXY's when the listener takes it; never
     `X-Forwarded-For`, which a client writes), an IPv4 address or an IPv6 /64. The buckets of a listener are kept in two
@@ -479,6 +481,10 @@ no handshake.
   authenticated or ends; none without a source or with the ceiling off. Without the check, a source takes 5; with the
   exempt share as the others', 3; with the share never given back, the next is refused. `TestPreAuthShareTable`: a
   full map of 65,536 refuses a new source, not one in it, and makes room at 0 (without the bound, it grows).
+  `TestPreAuthShareExemptApart`: an exempt IPv6 address takes its 6 of 12 and a neighbour of its /64 its 3, whichever
+  comes first (with one map, the second takes 0 or 3). `TestPreAuthCeilingPROXY`: over h2c behind PROXY v2, four
+  sources, a stream each: the listener's ceiling of 3 refuses the fourth, at 3 waiting (without its check, all are
+  taken).
   `TestPreAuthCeilingTakesNothing` also: refused by its share, a stream gives back its connection's place and the
   ceiling's and takes no token (without that, it holds them). `infra/conf/xhttp_fork_test.go`:
   `serverPreAuthCeiling` left out, set, `0`, in `extra`, negative, in `extra` too (taken without the check).

@@ -698,9 +698,11 @@ func TestPreAuthCeiling(t *testing.T) {
 // shareOf is what the source of remoteAddr holds of h's ceiling.
 func shareOf(h *requestHandler, remoteAddr string) int32 {
 	key, _ := sourceKey(remoteAddr)
-	h.preAuthShares.mu.Lock()
-	defer h.preAuthShares.mu.Unlock()
-	return h.preAuthShares.n[key]
+	_, exempt, _ := h.buckets.source(remoteAddr)
+	shares := h.sharesOf(exempt)
+	shares.mu.Lock()
+	defer shares.mu.Unlock()
+	return shares.n[key]
 }
 
 // TestPreAuthShare: a source holds at most a quarter of the ceiling, an exempt
@@ -783,7 +785,7 @@ func TestPreAuthShare(t *testing.T) {
 			t.Fatal("without a source, stream ", i, ": ", code)
 		}
 	}
-	if len(h.preAuthShares.n) != 0 {
+	if len(h.preAuthShares[0].n)+len(h.preAuthShares[1].n) != 0 {
 		t.Fatal("counted without a source")
 	}
 	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: -1}
@@ -793,8 +795,89 @@ func TestPreAuthShare(t *testing.T) {
 			t.Fatal("without a ceiling, stream ", i, ": ", code)
 		}
 	}
-	if len(h.preAuthShares.n) != 0 {
+	if len(h.preAuthShares[0].n)+len(h.preAuthShares[1].n) != 0 {
 		t.Fatal("counted without a ceiling")
+	}
+}
+
+// TestPreAuthShareExemptApart: an exempt address and the others of its /64
+// count apart, each to its own share, whichever comes first.
+func TestPreAuthShareExemptApart(t *testing.T) {
+	for _, exemptFirst := range []bool{true, false} {
+		config := &Config{
+			Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 12,
+			ServerPreAuthExempt: []string{"2001:db8::1/128"},
+		}
+		_, open := holdingHandler(t, config)
+		taken := func(remoteAddr string) (k int) {
+			for range 8 {
+				if code, _, _ := open(context.Background(), remoteAddr); code == http.StatusOK {
+					k++
+				}
+			}
+			return k
+		}
+		var relay, neighbour int
+		if exemptFirst {
+			relay, neighbour = taken("[2001:db8::1]:1"), taken("[2001:db8::2]:1")
+		} else {
+			neighbour, relay = taken("[2001:db8::2]:1"), taken("[2001:db8::1]:1")
+		}
+		if relay != 6 || neighbour != 3 {
+			t.Fatal("exempt first ", exemptFirst, ": the relay took ", relay, ", its neighbour ", neighbour)
+		}
+	}
+}
+
+// TestPreAuthCeilingPROXY: over h2c behind PROXY, streams of four sources
+// from their connections: the listener's ceiling of 3 refuses the fourth,
+// which its share (1 of 3) would not.
+func TestPreAuthCeilingPROXY(t *testing.T) {
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthCeiling: 3}
+	dir, err := os.MkdirTemp("", "xs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "xhttp.sock")
+	ln, err := ListenXH(context.Background(), net.DomainAddress(path), 0, &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: config,
+		SocketSettings:   &internet.SocketConfig{AcceptProxyProtocol: true},
+	}, func(c stat.Connection) {}) // silent: each holds its place
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	h := ln.(*Listener).server.Handler.(*requestHandler)
+	dial := func(source string) *http2.ClientConn {
+		raw, err := gonet.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		src, _ := gonet.ResolveTCPAddr("tcp", source)
+		dst, _ := gonet.ResolveTCPAddr("tcp", "198.51.100.1:443")
+		if _, err := proxyproto.HeaderProxyFromAddrs(2, src, dst).WriteTo(raw); err != nil {
+			t.Fatal(err)
+		}
+		cc, err := (&http2.Transport{AllowHTTP: true}).NewClientConn(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cc
+	}
+	for i := range 4 {
+		want := http.StatusOK
+		if i == 3 {
+			want = http.StatusTooManyRequests
+		}
+		if got := openStreams(t, dial(fmt.Sprint("192.0.2.", i+1, ":1000")), config, 1); got[want] != 1 {
+			t.Fatal("source ", i+1, ": ", got)
+		}
+	}
+	if n := h.preAuthWaiting.Load(); n != 3 {
+		t.Fatal(n, " waiting")
 	}
 }
 
@@ -964,13 +1047,13 @@ func TestPreAuthCeilingRace(t *testing.T) {
 					bad.Store(fmt.Sprint(n, " waiting on a connection"))
 				}
 			}
-			h.preAuthShares.mu.Lock()
-			for _, n := range h.preAuthShares.n {
+			h.preAuthShares[0].mu.Lock()
+			for _, n := range h.preAuthShares[0].n {
 				if n < 1 || n > ceiling/preAuthShareDivisor {
 					bad.Store(fmt.Sprint(n, " waiting of a source"))
 				}
 			}
-			h.preAuthShares.mu.Unlock()
+			h.preAuthShares[0].mu.Unlock()
 		}
 	})
 
@@ -1004,8 +1087,8 @@ func TestPreAuthCeilingRace(t *testing.T) {
 			t.Fatal(n, " waiting on connection ", i, " at the end")
 		}
 	}
-	if len(h.preAuthShares.n) != 0 {
-		t.Fatal(h.preAuthShares.n, " waiting of sources at the end")
+	if len(h.preAuthShares[0].n) != 0 {
+		t.Fatal(h.preAuthShares[0].n, " waiting of sources at the end")
 	}
 	if codes[http.StatusOK].Load() == 0 || codes[http.StatusTooManyRequests].Load() == 0 {
 		t.Fatal(codes[http.StatusOK].Load(), " taken, ", codes[http.StatusTooManyRequests].Load(), " refused")

@@ -180,7 +180,8 @@ func preAuthShare(ceiling int32, exempt bool) int32 {
 }
 
 // preAuthShares counts the streams of a listener that wait for their UUID, by source (an IPv4 address, an IPv6
-// /64). Apart from the buckets, whose generations forget sources: an entry is there while its source has a stream
+// /64): a listener has one for the sources in serverPreAuthExempt, one for the others, as it has two tables of
+// buckets, so that an exempt address and the others of its /64 do not count together. Apart from the buckets, whose generations forget sources: an entry is there while its source has a stream
 // that waits, and goes at 0. A stream takes its source's after a place under the ceiling, so the entries are at most
 // the ceiling, and at most preAuthSources whatever it is: a source new to a full table is over its share.
 type preAuthShares struct {
@@ -201,6 +202,14 @@ func (s *preAuthShares) take(key [16]byte, limit int32) bool {
 	}
 	s.n[key] = v + 1
 	return true
+}
+
+// sharesOf is the table of shares of the exempt sources, or of the others.
+func (h *requestHandler) sharesOf(exempt bool) *preAuthShares {
+	if exempt {
+		return &h.preAuthShares[1]
+	}
+	return &h.preAuthShares[0]
 }
 
 // release counts one stream of key less.
@@ -358,12 +367,12 @@ func (h *requestHandler) admitPreAuth(request *http.Request) (release func(), ok
 		}
 		held = append(held, func() { h.preAuthWaiting.Add(-1) })
 		if hasSource {
-			key := sourceKeyOf(addr)
-			if !h.preAuthShares.take(key, preAuthShare(ceiling, exempt)) {
+			key, shares := sourceKeyOf(addr), h.sharesOf(exempt)
+			if !shares.take(key, preAuthShare(ceiling, exempt)) {
 				free()
 				return nil, false
 			}
-			held = append(held, func() { h.preAuthShares.release(key) })
+			held = append(held, func() { shares.release(key) })
 		}
 	}
 	if hasSource && !h.buckets.takeSource(addr, exempt) {

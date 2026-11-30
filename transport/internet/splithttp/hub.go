@@ -44,9 +44,9 @@ type requestHandler struct {
 	sessions       sync.Map
 	localAddr      net.Addr
 	socketSettings *internet.SocketConfig
-	buckets        *preAuthBuckets // fork: of new streams before their UUID, by source (FORK.md, 8)
-	preAuthWaiting atomic.Int32    // fork: the listener's streams that wait for their UUID (FORK.md, 8)
-	preAuthShares  preAuthShares   // fork: those streams by source (FORK.md, 8)
+	buckets        *preAuthBuckets  // fork: of new streams before their UUID, by source (FORK.md, 8)
+	preAuthWaiting atomic.Int32     // fork: the listener's streams that wait for their UUID (FORK.md, 8)
+	preAuthShares  [2]preAuthShares // fork: those streams by source, the others' and the exempt ones' (FORK.md, 8)
 }
 
 type httpSession struct {
