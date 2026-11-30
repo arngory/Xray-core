@@ -106,6 +106,9 @@ func TestFamilyPickNoRoute(t *testing.T) {
 		if err == nil {
 			conn.Close()
 		}
+		if go_errors.Is(err, syscall.EAFNOSUPPORT) {
+			t.Skip("no IPv6 in this kernel (ipv6.disable=1): no IPv6 route to look up")
+		}
 		if os.Getenv(routelessEnv) != "" {
 			t.Fatal("a route to 2001:db8::1 in the test's network namespace: ", err)
 		}
