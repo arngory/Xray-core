@@ -93,7 +93,7 @@ func TestPreAuthBucket(t *testing.T) {
 	config := &Config{Path: "/sh", Mode: "stream-one"}
 	h := newTestHandler(config, func(c stat.Connection) { c.Close() })
 	now := time.Unix(1_000_000, 0)
-	h.buckets.now = func() time.Time { return now }
+	h.buckets.normal.now = func() time.Time { return now }
 	// X-Forwarded-For is no source, even when trusted.
 	h.socketSettings = &internet.SocketConfig{TrustedXForwardedFor: []string{"X-Forwarded-For"}}
 
@@ -157,7 +157,7 @@ func TestPreAuthBucket(t *testing.T) {
 }
 
 func TestPreAuthBucketGenerations(t *testing.T) {
-	b, _ := newSourceBuckets(&Config{})
+	b := newSourceBuckets(preAuthRate, preAuthBurst)
 	now := time.Unix(1_000_000, 0)
 	b.now = func() time.Time { return now }
 	for range preAuthBurst {
@@ -215,7 +215,7 @@ func TestPreAuthSettings(t *testing.T) {
 	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthRate: 1, ServerPreAuthBurst: 3}
 	h := newTestHandler(config, func(c stat.Connection) { c.Close() })
 	now := time.Unix(1_000_000, 0)
-	h.buckets.now = func() time.Time { return now }
+	h.buckets.normal.now = func() time.Time { return now }
 	for i := range 4 {
 		if got, want := stream(h, config), map[bool]int{true: 200, false: 429}[i < 3]; got != want {
 			t.Fatal("stream ", i, ": ", got)
@@ -225,11 +225,11 @@ func TestPreAuthSettings(t *testing.T) {
 	if got := stream(h, config); got != http.StatusOK {
 		t.Fatal("a second later: ", got)
 	}
-	if h.buckets.generation != time.Minute {
-		t.Fatal("generation ", h.buckets.generation)
+	if h.buckets.normal.generation != time.Minute {
+		t.Fatal("generation ", h.buckets.normal.generation)
 	}
 	// A generation no shorter than an empty bucket takes to fill.
-	if b, _ := newSourceBuckets(&Config{ServerPreAuthRate: 1, ServerPreAuthBurst: 600}); b.generation != 10*time.Minute {
+	if b := newSourceBuckets(1, 600); b.generation != 10*time.Minute {
 		t.Fatal("generation ", b.generation)
 	}
 
@@ -239,7 +239,7 @@ func TestPreAuthSettings(t *testing.T) {
 		{Path: "/sh", Mode: "stream-one", ServerPreAuthBurst: -1},
 	} {
 		h := newTestHandler(config, func(c stat.Connection) { c.Close() })
-		if h.buckets != nil {
+		if h.buckets.normal != nil {
 			t.Fatal("a bucket without its numbers")
 		}
 		for range preAuthBurst + 10 {
@@ -437,34 +437,97 @@ func TestPreAuth429Stream(t *testing.T) {
 }
 
 // TestPreAuthExempt: a source in serverPreAuthExempt (a relay, whose clients
-// all have its address) has no bucket, and keeps the limit of a connection.
+// all have its address) has a bucket of its own numbers, ten times the others'
+// by default, and keeps the limit of a connection.
 func TestPreAuthExempt(t *testing.T) {
-	if _, err := newSourceBuckets(&Config{ServerPreAuthExempt: []string{"relay.example"}}); err == nil {
-		t.Fatal("a name taken for a prefix")
+	// The list is checked whatever buckets are on.
+	for _, config := range []*Config{
+		{ServerPreAuthExempt: []string{"relay.example"}},
+		{ServerPreAuthExempt: []string{"relay.example"}, ServerPreAuthRate: -1, ServerPreAuthExemptRate: -1},
+	} {
+		if _, err := newPreAuthBuckets(config); err == nil {
+			t.Fatal("a name taken for a prefix")
+		}
 	}
 
-	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthBurst: 2, ServerPreAuthRate: 1,
-		ServerPreAuthExempt: []string{"192.0.2.0/24", "2001:db8::/32", "::ffff:203.0.113.0/120"}}
-	h := newTestHandler(config, func(c stat.Connection) { c.Close() })
-	stream := func(remoteAddr string) int {
-		req := newTestRequest(context.Background(), config, "POST", "", "", strings.NewReader("x"))
-		req.RemoteAddr = remoteAddr
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		return w.Code
+	if got := (&Config{}).GetNormalizedServerPreAuthExemptRate(); got != 500 {
+		t.Error("serverPreAuthExemptRate by default: ", got)
 	}
-	for _, addr := range []string{"192.0.2.1:1000", "[::ffff:192.0.2.200]:1000", "[2001:db8:1:2::3]:1000", "203.0.113.9:1000"} {
-		for i := range 10 {
-			if got := stream(addr); got != http.StatusOK {
-				t.Fatal(addr, ", stream ", i, ": ", got)
+	if got := (&Config{}).GetNormalizedServerPreAuthExemptBurst(); got != 10000 {
+		t.Error("serverPreAuthExemptBurst by default: ", got)
+	}
+
+	newHandler := func(config *Config) (stream func(string) int, now *time.Time) {
+		h := newTestHandler(config, func(c stat.Connection) { c.Close() })
+		t0 := time.Unix(1_000_000, 0)
+		now = &t0
+		for _, b := range []*sourceBuckets{h.buckets.normal, h.buckets.exempt} {
+			if b != nil {
+				b.now = func() time.Time { return *now }
 			}
 		}
+		return func(remoteAddr string) int {
+			req := newTestRequest(context.Background(), config, "POST", "", "", strings.NewReader("x"))
+			req.RemoteAddr = remoteAddr
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			return w.Code
+		}, now
 	}
-	for _, addr := range []string{"192.0.3.1:1000", "[2001:db9::1]:1000"} {
-		got := []int{stream(addr), stream(addr), stream(addr)}
-		if got[0] != 200 || got[1] != 200 || got[2] != 429 {
-			t.Fatal(addr, " outside: ", got)
+	taken := func(stream func(string) int, addr string, n int) (k int) {
+		for range n {
+			if stream(addr) == http.StatusOK {
+				k++
+			}
 		}
+		return k
+	}
+	exempt := []string{"192.0.2.0/24", "2001:db8::/32", "::ffff:203.0.113.0/120"}
+
+	// The defaults: an exempt source passes more than the others' 1000, up to its own 10,000.
+	config := &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt}
+	stream, _ := newHandler(config)
+	if got := taken(stream, "192.0.2.1:1000", preAuthExemptBurst+10); got != preAuthExemptBurst {
+		t.Fatal("an exempt source: ", got, " taken")
+	}
+	if got := taken(stream, "198.51.100.1:1000", preAuthBurst+10); got != preAuthBurst {
+		t.Fatal("another source: ", got, " taken")
+	}
+
+	// Smaller numbers: by address, IPv4 mapped or not, IPv6 by /64; its rate.
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt,
+		ServerPreAuthRate: 1, ServerPreAuthBurst: 2, ServerPreAuthExemptRate: 3, ServerPreAuthExemptBurst: 5}
+	stream, now := newHandler(config)
+	for _, c := range []struct {
+		addr string
+		want int
+	}{
+		{"192.0.2.1:1000", 5},
+		{"[::ffff:192.0.2.1]:2000", 0}, // the same source
+		{"192.0.2.2:1000", 5},          // another relay
+		{"[2001:db8:1:2::3]:1000", 5},
+		{"[2001:db8:1:2::4]:1000", 0}, // the same /64
+		{"203.0.113.9:1000", 5},
+		{"192.0.3.1:1000", 2}, // not exempt
+		{"[2001:db9::1]:1000", 2},
+	} {
+		if got := taken(stream, c.addr, 10); got != c.want {
+			t.Fatal(c.addr, ": ", got, " taken, want ", c.want)
+		}
+	}
+	*now = now.Add(time.Second)
+	if got := taken(stream, "192.0.2.1:1000", 10); got != 3 {
+		t.Fatal("an exempt source a second later: ", got, " taken")
+	}
+
+	// Its bucket off (0 in JSON, negative here), an exempt source has none.
+	config = &Config{Path: "/sh", Mode: "stream-one", ServerPreAuthExempt: exempt, ServerPreAuthExemptBurst: -1}
+	stream, _ = newHandler(config)
+	if got := taken(stream, "192.0.2.1:1000", preAuthExemptBurst+10); got != preAuthExemptBurst+10 {
+		t.Fatal("no exempt bucket: ", got, " taken")
+	}
+	if got := taken(stream, "198.51.100.1:1000", preAuthBurst+10); got != preAuthBurst {
+		t.Fatal("no exempt bucket, another source: ", got, " taken")
 	}
 
 	// The limit of a connection still holds for an exempt source.

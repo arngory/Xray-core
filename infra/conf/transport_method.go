@@ -264,42 +264,44 @@ func (c *TCPConfig) Build() (proto.Message, error) {
 }
 
 type SplitHTTPConfig struct {
-	Host                 string            `json:"host"`
-	Path                 string            `json:"path"`
-	Mode                 string            `json:"mode"`
-	Headers              map[string]string `json:"headers"`
-	XPaddingBytes        Int32Range        `json:"xPaddingBytes"`
-	XPaddingObfsMode     bool              `json:"xPaddingObfsMode"`
-	XPaddingKey          string            `json:"xPaddingKey"`
-	XPaddingHeader       string            `json:"xPaddingHeader"`
-	XPaddingPlacement    string            `json:"xPaddingPlacement"`
-	XPaddingMethod       string            `json:"xPaddingMethod"`
-	UplinkHTTPMethod     string            `json:"uplinkHTTPMethod"`
-	SessionIDPlacement   string            `json:"sessionIDPlacement"`
-	SessionIDKey         string            `json:"sessionIDKey"`
-	SessionIDTable       string            `json:"sessionIDTable"`
-	SessionIDLength      Int32Range        `json:"sessionIDLength"`
-	SeqPlacement         string            `json:"seqPlacement"`
-	SeqKey               string            `json:"seqKey"`
-	UplinkDataPlacement  string            `json:"uplinkDataPlacement"`
-	UplinkDataKey        string            `json:"uplinkDataKey"`
-	UplinkChunkSize      Int32Range        `json:"uplinkChunkSize"`
-	NoGRPCHeader         bool              `json:"noGRPCHeader"`
-	NoSSEHeader          bool              `json:"noSSEHeader"`
-	ScMaxEachPostBytes   Int32Range        `json:"scMaxEachPostBytes"`
-	ScMinPostsIntervalMs Int32Range        `json:"scMinPostsIntervalMs"`
-	ScMaxBufferedPosts   int64             `json:"scMaxBufferedPosts"`
-	ScStreamUpServerSecs Int32Range        `json:"scStreamUpServerSecs"`
-	ServerMaxHeaderBytes int32             `json:"serverMaxHeaderBytes"`
-	ServerIdleTimeout    int32             `json:"serverIdleTimeout"`    // fork (FORK.md, 8)
-	ServerPreAuthStreams *int32            `json:"serverPreAuthStreams"` // fork (FORK.md, 8)
-	ServerPreAuthRate    *int32            `json:"serverPreAuthRate"`    // fork
-	ServerPreAuthBurst   *int32            `json:"serverPreAuthBurst"`   // fork
-	ServerPreAuthExempt  []string          `json:"serverPreAuthExempt"`  // fork
-	Xmux                 XmuxConfig        `json:"xmux"`
-	DownloadSettings     *StreamConfig     `json:"downloadSettings"`
-	H2Params             json.RawMessage   `json:"h2Params"`
-	Extra                json.RawMessage   `json:"extra"`
+	Host                     string            `json:"host"`
+	Path                     string            `json:"path"`
+	Mode                     string            `json:"mode"`
+	Headers                  map[string]string `json:"headers"`
+	XPaddingBytes            Int32Range        `json:"xPaddingBytes"`
+	XPaddingObfsMode         bool              `json:"xPaddingObfsMode"`
+	XPaddingKey              string            `json:"xPaddingKey"`
+	XPaddingHeader           string            `json:"xPaddingHeader"`
+	XPaddingPlacement        string            `json:"xPaddingPlacement"`
+	XPaddingMethod           string            `json:"xPaddingMethod"`
+	UplinkHTTPMethod         string            `json:"uplinkHTTPMethod"`
+	SessionIDPlacement       string            `json:"sessionIDPlacement"`
+	SessionIDKey             string            `json:"sessionIDKey"`
+	SessionIDTable           string            `json:"sessionIDTable"`
+	SessionIDLength          Int32Range        `json:"sessionIDLength"`
+	SeqPlacement             string            `json:"seqPlacement"`
+	SeqKey                   string            `json:"seqKey"`
+	UplinkDataPlacement      string            `json:"uplinkDataPlacement"`
+	UplinkDataKey            string            `json:"uplinkDataKey"`
+	UplinkChunkSize          Int32Range        `json:"uplinkChunkSize"`
+	NoGRPCHeader             bool              `json:"noGRPCHeader"`
+	NoSSEHeader              bool              `json:"noSSEHeader"`
+	ScMaxEachPostBytes       Int32Range        `json:"scMaxEachPostBytes"`
+	ScMinPostsIntervalMs     Int32Range        `json:"scMinPostsIntervalMs"`
+	ScMaxBufferedPosts       int64             `json:"scMaxBufferedPosts"`
+	ScStreamUpServerSecs     Int32Range        `json:"scStreamUpServerSecs"`
+	ServerMaxHeaderBytes     int32             `json:"serverMaxHeaderBytes"`
+	ServerIdleTimeout        int32             `json:"serverIdleTimeout"`        // fork (FORK.md, 8)
+	ServerPreAuthStreams     *int32            `json:"serverPreAuthStreams"`     // fork (FORK.md, 8)
+	ServerPreAuthRate        *int32            `json:"serverPreAuthRate"`        // fork
+	ServerPreAuthBurst       *int32            `json:"serverPreAuthBurst"`       // fork
+	ServerPreAuthExempt      []string          `json:"serverPreAuthExempt"`      // fork
+	ServerPreAuthExemptRate  *int32            `json:"serverPreAuthExemptRate"`  // fork
+	ServerPreAuthExemptBurst *int32            `json:"serverPreAuthExemptBurst"` // fork
+	Xmux                     XmuxConfig        `json:"xmux"`
+	DownloadSettings         *StreamConfig     `json:"downloadSettings"`
+	H2Params                 json.RawMessage   `json:"h2Params"`
+	Extra                    json.RawMessage   `json:"extra"`
 }
 
 type XmuxConfig struct {
@@ -490,6 +492,14 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	serverPreAuthExemptRate, err := preAuth("serverPreAuthExemptRate", c.ServerPreAuthExemptRate)
+	if err != nil {
+		return nil, err
+	}
+	serverPreAuthExemptBurst, err := preAuth("serverPreAuthExemptBurst", c.ServerPreAuthExemptBurst)
+	if err != nil {
+		return nil, err
+	}
 	var serverPreAuthExempt []string
 	if len(c.ServerPreAuthExempt) > 0 {
 		prefixes, err := splithttp.ParsePreAuthExempt(c.ServerPreAuthExempt)
@@ -519,39 +529,41 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 	}
 
 	config := &splithttp.Config{
-		Host:                 c.Host,
-		Path:                 c.Path,
-		Mode:                 c.Mode,
-		Headers:              c.Headers,
-		XPaddingBytes:        newRangeConfig(c.XPaddingBytes),
-		XPaddingObfsMode:     c.XPaddingObfsMode,
-		XPaddingKey:          c.XPaddingKey,
-		XPaddingHeader:       c.XPaddingHeader,
-		XPaddingPlacement:    c.XPaddingPlacement,
-		XPaddingMethod:       c.XPaddingMethod,
-		UplinkHTTPMethod:     c.UplinkHTTPMethod,
-		SessionIDPlacement:   c.SessionIDPlacement,
-		SeqPlacement:         c.SeqPlacement,
-		SessionIDKey:         c.SessionIDKey,
-		SeqKey:               c.SeqKey,
-		UplinkDataPlacement:  c.UplinkDataPlacement,
-		UplinkDataKey:        c.UplinkDataKey,
-		UplinkChunkSize:      newRangeConfig(c.UplinkChunkSize),
-		NoGRPCHeader:         c.NoGRPCHeader,
-		NoSSEHeader:          c.NoSSEHeader,
-		ScMaxEachPostBytes:   newRangeConfig(c.ScMaxEachPostBytes),
-		ScMinPostsIntervalMs: newRangeConfig(c.ScMinPostsIntervalMs),
-		ScMaxBufferedPosts:   c.ScMaxBufferedPosts,
-		ScStreamUpServerSecs: newRangeConfig(c.ScStreamUpServerSecs),
-		ServerMaxHeaderBytes: c.ServerMaxHeaderBytes,
-		ServerIdleTimeout:    c.ServerIdleTimeout,
-		ServerPreAuthStreams: serverPreAuthStreams,
-		ServerPreAuthRate:    serverPreAuthRate,
-		ServerPreAuthBurst:   serverPreAuthBurst,
-		ServerPreAuthExempt:  serverPreAuthExempt,
-		SessionIDTable:       c.SessionIDTable,
-		SessionIDLength:      newRangeConfig(c.SessionIDLength),
-		H2Params:             c.H2Params,
+		Host:                     c.Host,
+		Path:                     c.Path,
+		Mode:                     c.Mode,
+		Headers:                  c.Headers,
+		XPaddingBytes:            newRangeConfig(c.XPaddingBytes),
+		XPaddingObfsMode:         c.XPaddingObfsMode,
+		XPaddingKey:              c.XPaddingKey,
+		XPaddingHeader:           c.XPaddingHeader,
+		XPaddingPlacement:        c.XPaddingPlacement,
+		XPaddingMethod:           c.XPaddingMethod,
+		UplinkHTTPMethod:         c.UplinkHTTPMethod,
+		SessionIDPlacement:       c.SessionIDPlacement,
+		SeqPlacement:             c.SeqPlacement,
+		SessionIDKey:             c.SessionIDKey,
+		SeqKey:                   c.SeqKey,
+		UplinkDataPlacement:      c.UplinkDataPlacement,
+		UplinkDataKey:            c.UplinkDataKey,
+		UplinkChunkSize:          newRangeConfig(c.UplinkChunkSize),
+		NoGRPCHeader:             c.NoGRPCHeader,
+		NoSSEHeader:              c.NoSSEHeader,
+		ScMaxEachPostBytes:       newRangeConfig(c.ScMaxEachPostBytes),
+		ScMinPostsIntervalMs:     newRangeConfig(c.ScMinPostsIntervalMs),
+		ScMaxBufferedPosts:       c.ScMaxBufferedPosts,
+		ScStreamUpServerSecs:     newRangeConfig(c.ScStreamUpServerSecs),
+		ServerMaxHeaderBytes:     c.ServerMaxHeaderBytes,
+		ServerIdleTimeout:        c.ServerIdleTimeout,
+		ServerPreAuthStreams:     serverPreAuthStreams,
+		ServerPreAuthRate:        serverPreAuthRate,
+		ServerPreAuthBurst:       serverPreAuthBurst,
+		ServerPreAuthExempt:      serverPreAuthExempt,
+		ServerPreAuthExemptRate:  serverPreAuthExemptRate,
+		ServerPreAuthExemptBurst: serverPreAuthExemptBurst,
+		SessionIDTable:           c.SessionIDTable,
+		SessionIDLength:          newRangeConfig(c.SessionIDLength),
+		H2Params:                 c.H2Params,
 		Xmux: &splithttp.XmuxConfig{
 			MaxConcurrency:   newRangeConfig(c.Xmux.MaxConcurrency),
 			MaxConnections:   newRangeConfig(c.Xmux.MaxConnections),

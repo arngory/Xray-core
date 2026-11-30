@@ -325,16 +325,23 @@ no handshake.
   and shares its connections, so the bucket and the limit of a connection count all of them together: turn them off or
   scale them there. Form A is behind raycontrol's front, which gives PROXY v2 over a unix socket.
 
-  `serverPreAuthExempt`: prefixes (CIDR) or addresses whose sources have no bucket; the limit of a connection still
-  holds for them. On a raycontrol exit a relay masquerades its clients (raycontrol `relay-v1` §2), so all of them have
-  the relay's address, which `conn-limit-v1` exempts from its limits of an address on purpose; raycontrol renders its
-  relays' addresses here. Checked when the config is built (`splithttp.ParsePreAuthExempt`, also when the listener
-  starts): a name or a bad prefix is refused; an IPv4 prefix mapped to IPv6 is taken as IPv4. Field 35 of the protobuf.
+  `serverPreAuthExempt`: prefixes (CIDR) or addresses whose sources have a bucket of their own numbers,
+  `serverPreAuthExemptRate` a second and `serverPreAuthExemptBurst` at most, 500 and 10,000 by default (ten times the
+  others'), with the same rules (left out, the default; `0`, no bucket for them, an operator's choice; negative refused;
+  fields 36 and 37, `0` the default and negative off). Their bucket is by source as any other (a relay's address), in a
+  table of its own. The limit of a connection still holds for them. On a raycontrol exit a relay masquerades its clients
+  (raycontrol `relay-v1` §2), so all of them have the relay's address, which `conn-limit-v1` exempts from its limits of
+  an address on purpose: the others' bucket would give all users of a relay one 50 a second. None at all would leave a
+  relay's address unlimited, as nothing else counts its connections at Xray: some 50 connections a second × 128 streams,
+  recycled within the handshake's deadline. raycontrol is to render its relays' addresses here (`xhttp-a-v1` §3.1, §9).
+  The list is checked when the config is built (`splithttp.ParsePreAuthExempt`) and when the listener starts, whatever
+  buckets are on: a name or a bad prefix is refused; an IPv4 prefix mapped to IPv6 is taken as IPv4. Field 35 of the
+  protobuf.
 
   Hooks: in `hub.go`, the `buckets` field of `requestHandler` (made in `ListenXH`), `ConnContext` of the server, the
   check at the top of the branch that gives a stream to the inbound (for a request without a session) and
   `conn.authenticated`; in `connection.go`, the field and `Authenticated`; in `config.proto` (`config.pb.go` generated),
-  the four fields; in `infra/conf/transport_method.go`, their JSON and checks; in `proxy/vless/inbound/inbound.go`,
+  the six fields; in `infra/conf/transport_method.go`, their JSON and checks; in `proxy/vless/inbound/inbound.go`,
   `Process`, the call once the user is found. Not for other uses of XHTTP: an inbound other than VLESS never says
   `Authenticated`, so over XHTTP its streams of `stream-one` count for their life (128 at once on a connection by
   default, where Go's h2 takes 250), and every new one takes a token; a stream-down GET of the other modes is not
@@ -371,9 +378,11 @@ no handshake.
   bucket. Over a unix socket with PROXY v2, two sources have their own buckets and two connections of one source share
   one; without PROXY, no bucket. With a raw framer, the `429`: HEADERS that end the stream, then `RST_STREAM`
   `NO_ERROR`. `infra/conf/xhttp_fork_test.go`: the three settings, left out, set, `0`, in `extra`, negative.
-  `TestPreAuthExempt`: sources in `serverPreAuthExempt`, IPv4, mapped, IPv6, have no bucket (with the exemption off, the
-  third stream of one is refused) and keep the limit of a connection; others have theirs; a name is refused. In
-  `infra/conf`: the list normalized, in `extra` too, and bad entries refused.
+  `TestPreAuthExempt`: an exempt source, by default, takes 10,000 streams, more than another's 1000, and no more (with
+  its bucket taken out of the code, it takes all); with smaller numbers, by address, IPv4 mapped or not, IPv6 by /64,
+  and its rate; with its bucket off, all; the limit of a connection holds; a name in the list is refused even with every
+  bucket off (taken without the check, as before this). In `infra/conf`: the list normalized, in `extra` too, bad
+  entries refused; the two numbers left out, set, `0`, negative.
 - `splithttp/reality_test.go`: `Test_ListenXHAndDial` over REALITY, the server in `auto` and in `stream-one`, the client
   in `auto` (which picks `stream-one` over REALITY).
 - `splithttp/idle_test.go`: with `serverIdleTimeout` 1, a connection of h2 whose stream is over is closed after a

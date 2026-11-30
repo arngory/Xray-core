@@ -43,7 +43,7 @@ type requestHandler struct {
 	sessions       sync.Map
 	localAddr      net.Addr
 	socketSettings *internet.SocketConfig
-	buckets        *sourceBuckets // fork: of new streams before their UUID, by source (FORK.md, 8)
+	buckets        *preAuthBuckets // fork: of new streams before their UUID, by source (FORK.md, 8)
 }
 
 type httpSession struct {
@@ -498,7 +498,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		sessions:       sync.Map{},
 		socketSettings: streamSettings.SocketSettings,
 	}
-	buckets, bucketsErr := newSourceBuckets(l.config) // fork (FORK.md, 8)
+	buckets, bucketsErr := newPreAuthBuckets(l.config) // fork (FORK.md, 8)
 	if bucketsErr != nil {
 		return nil, bucketsErr
 	}

@@ -19,7 +19,7 @@ import (
 // newTestHandler is the request handler ListenXH makes for config, its
 // connections given to addConn.
 func newTestHandler(config *Config, addConn func(stat.Connection)) *requestHandler {
-	buckets, err := newSourceBuckets(config)
+	buckets, err := newPreAuthBuckets(config)
 	if err != nil {
 		panic(err)
 	}

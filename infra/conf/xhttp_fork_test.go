@@ -98,6 +98,31 @@ func TestXHTTPServerPreAuthExempt(t *testing.T) {
 	if c, err := buildXHTTP(t, `{"extra": {"serverPreAuthExempt": ["192.0.2.0/24"]}}`); err != nil || len(c.ServerPreAuthExempt) != 1 {
 		t.Error("in extra: ", c, err)
 	}
+	for _, c := range []struct {
+		json        string
+		rate, burst int32 // in the protobuf
+		normRate    int32
+		normBurst   int32
+	}{
+		{`{}`, 0, 0, 500, 10000},
+		{`{"serverPreAuthExemptRate": 100, "serverPreAuthExemptBurst": 3000}`, 100, 3000, 100, 3000},
+		{`{"serverPreAuthExemptRate": 0}`, -1, 0, 0, 10000},
+		{`{"extra": {"serverPreAuthExemptBurst": 0}}`, 0, -1, 500, 0},
+	} {
+		x, err := buildXHTTP(t, c.json)
+		if err != nil {
+			t.Fatal(c.json, ": ", err)
+		}
+		if x.ServerPreAuthExemptRate != c.rate || x.ServerPreAuthExemptBurst != c.burst ||
+			x.GetNormalizedServerPreAuthExemptRate() != c.normRate || x.GetNormalizedServerPreAuthExemptBurst() != c.normBurst {
+			t.Error(c.json, ": ", x.ServerPreAuthExemptRate, " ", x.ServerPreAuthExemptBurst)
+		}
+	}
+	for _, name := range []string{"serverPreAuthExemptRate", "serverPreAuthExemptBurst"} {
+		if _, err := buildXHTTP(t, `{"`+name+`": -1}`); err == nil || !strings.Contains(err.Error(), name) {
+			t.Error(name, " negative: ", err)
+		}
+	}
 	for _, bad := range []string{`"relay.example"`, `"192.0.2.0/33"`, `""`, `"::ffff:0.0.0.0/64"`} {
 		if _, err := buildXHTTP(t, `{"serverPreAuthExempt": [`+bad+`]}`); err == nil || !strings.Contains(err.Error(), "serverPreAuthExempt") {
 			t.Error(bad, ": ", err)

@@ -2,7 +2,8 @@ package splithttp
 
 // fork: the streams a client may open before VLESS reads their UUID (FORK.md, 8). The defaults are raycontrol's
 // starting numbers (xhttp-a-v1 §9), to be set by measurement; serverPreAuthStreams, serverPreAuthRate and
-// serverPreAuthBurst change them.
+// serverPreAuthBurst change them, and serverPreAuthExemptRate and serverPreAuthExemptBurst those of the sources in
+// serverPreAuthExempt.
 
 import (
 	"context"
@@ -22,6 +23,10 @@ const (
 	// preAuthRate tokens a second, preAuthBurst at most.
 	preAuthRate  = 50
 	preAuthBurst = 1000
+	// preAuthExemptRate and preAuthExemptBurst are the bucket of a source in serverPreAuthExempt (a relay, whose
+	// clients all have its address): ten times the others'.
+	preAuthExemptRate  = 500
+	preAuthExemptBurst = 10000
 	// preAuthSources is how many sources a generation of the buckets holds; a generation turns once it is full or
 	// a generation old, and the one before it is forgotten. A generation is a minute, or the time an empty bucket
 	// takes to fill if longer: a bucket that old is full again, so forgetting it changes nothing.
@@ -52,6 +57,14 @@ func (c *Config) GetNormalizedServerPreAuthBurst() int32 {
 	return normalizedPreAuth(c.ServerPreAuthBurst, preAuthBurst)
 }
 
+func (c *Config) GetNormalizedServerPreAuthExemptRate() int32 {
+	return normalizedPreAuth(c.ServerPreAuthExemptRate, preAuthExemptRate)
+}
+
+func (c *Config) GetNormalizedServerPreAuthExemptBurst() int32 {
+	return normalizedPreAuth(c.ServerPreAuthExemptBurst, preAuthExemptBurst)
+}
+
 type preAuthConnKey struct{}
 
 // preAuthConn counts the streams of a connection that wait for their UUID.
@@ -69,34 +82,67 @@ type sourceBucket struct {
 	at     int64 // UnixNano of the last take
 }
 
+// preAuthBuckets are the buckets of a listener: those of the sources in serverPreAuthExempt, and the others'.
+type preAuthBuckets struct {
+	normal, exempt *sourceBuckets // nil: none
+	exemptPrefixes []netip.Prefix
+}
+
+// newPreAuthBuckets returns the buckets of config. serverPreAuthExempt is checked even with no bucket on.
+func newPreAuthBuckets(config *Config) (*preAuthBuckets, error) {
+	prefixes, err := ParsePreAuthExempt(config.ServerPreAuthExempt)
+	if err != nil {
+		return nil, err
+	}
+	return &preAuthBuckets{
+		normal:         newSourceBuckets(config.GetNormalizedServerPreAuthRate(), config.GetNormalizedServerPreAuthBurst()),
+		exempt:         newSourceBuckets(config.GetNormalizedServerPreAuthExemptRate(), config.GetNormalizedServerPreAuthExemptBurst()),
+		exemptPrefixes: prefixes,
+	}, nil
+}
+
+// take takes a token of the bucket of the source of remoteAddr: the exempt ones' for a source in serverPreAuthExempt,
+// else the others'. A request without a source (a unix socket without PROXY) has no bucket: one bucket for all such
+// requests would throttle every client behind them together.
+func (p *preAuthBuckets) take(remoteAddr string) bool {
+	addr, ok := sourceAddr(remoteAddr)
+	if !ok {
+		return true
+	}
+	b := p.normal
+	for _, prefix := range p.exemptPrefixes {
+		if prefix.Contains(addr) {
+			b = p.exempt
+			break
+		}
+	}
+	if b == nil {
+		return true
+	}
+	return b.takeAddr(addr)
+}
+
 // sourceBuckets are the buckets of new streams by source, in two generations.
 type sourceBuckets struct {
 	rate, burst float64
 	generation  time.Duration
-	exempt      []netip.Prefix
 	mu          sync.Mutex
 	now         func() time.Time
 	turned      time.Time
 	cur, old    map[[16]byte]sourceBucket
 }
 
-// newSourceBuckets returns the buckets of config, nil if it has none.
-func newSourceBuckets(config *Config) (*sourceBuckets, error) {
-	rate, burst := config.GetNormalizedServerPreAuthRate(), config.GetNormalizedServerPreAuthBurst()
+// newSourceBuckets returns the buckets of rate and burst, nil if either is 0.
+func newSourceBuckets(rate, burst int32) *sourceBuckets {
 	if rate == 0 || burst == 0 {
-		return nil, nil
-	}
-	exempt, err := ParsePreAuthExempt(config.ServerPreAuthExempt)
-	if err != nil {
-		return nil, err
+		return nil
 	}
 	return &sourceBuckets{
 		rate:       float64(rate),
 		burst:      float64(burst),
 		generation: max(preAuthGeneration, time.Duration(burst)*time.Second/time.Duration(rate)),
-		exempt:     exempt,
 		now:        time.Now,
-	}, nil
+	}
 }
 
 // ParsePreAuthExempt parses serverPreAuthExempt: prefixes (CIDR) or addresses, an IPv4 one mapped to IPv6 as IPv4.
@@ -149,19 +195,17 @@ func sourceKey(remoteAddr string) ([16]byte, bool) {
 	return sourceKeyOf(addr), true
 }
 
-// take takes a token of the source of remoteAddr. A request without a source (a unix socket without PROXY) has no
-// bucket: one bucket for all such requests would throttle every client behind them together. Nor has one from an
-// exempt prefix: a relay's clients all have its address.
+// take takes a token of the source of remoteAddr; one without a source has no bucket.
 func (b *sourceBuckets) take(remoteAddr string) bool {
 	addr, ok := sourceAddr(remoteAddr)
 	if !ok {
 		return true
 	}
-	for _, p := range b.exempt {
-		if p.Contains(addr) {
-			return true
-		}
-	}
+	return b.takeAddr(addr)
+}
+
+// takeAddr takes a token of the source of addr.
+func (b *sourceBuckets) takeAddr(addr netip.Addr) bool {
 	key := sourceKeyOf(addr)
 	b.mu.Lock()
 	defer b.mu.Unlock()
