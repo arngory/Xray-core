@@ -1,6 +1,6 @@
 # What this fork carries
 
-The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the eight changes
+The fork is upstream [XTLS/Xray-core](https://github.com/XTLS/Xray-core) **v26.11.9** (`676eaf6`) plus the nine changes
 below (branch `raycontrol/v26.11.9`; the first three were written on v26.10.31, branch `raycontrol/v26.10.31`, and
 moved onto v26.11.9 without a conflict), for the exits of raycontrol (`inner` and REALITY). Each is written to be
 rebased: new files where it could be, and in upstream's files only the narrow hooks listed here. A hook is marked
@@ -340,6 +340,47 @@ no handshake.
 Under `-race`, upstream's `Test_ListenXHAndDial_TLS` and `Test_ListenXHAndDial_QUIC` fail with races of their own (the
 TLS listener's certificate reload against its OCSP ticker; the QUIC test's `serverClosed`), the same without this
 section's changes.
+
+## 9. VLESS Encryption: the sessions of tickets have a budget
+
+Why: each 1-RTT handshake of VLESS Encryption puts a session in its instance's table for its ticket (with `600s`, kept
+300 to 600 s and then up to 3 min more for the reaper), and each 0-RTT handshake a key into the session of its ticket,
+both before the UUID is read. Nothing bounded the table nor the keys of a session: a client past REALITY (or TLS) could
+fill the memory of the process with handshakes alone. Over RAW the price of REALITY and the limit of new connections of
+an address slow that; over XHTTP (§8) the streams of a connection cost no REALITY handshake.
+
+- New: `proxy/vless/encryption/sessions.go`. An instance (a VLESS inbound with `decryption`) counts entries: a session
+  is one, each of its 0-RTT keys one more.
+  - A session takes 1024 keys (`maxSessionKeys`); the 1025th 0-RTT handshake on its ticket gets the answer to an expired
+    ticket (noise), the client makes a new session with 1-RTT, and the refused key is not kept.
+  - Past 65,536 entries (`sessionBudget`) the oldest sessions are evicted with their keys, from the front of `Tickets`
+    (in the order of issue). The count is one atomic of the instance and one in each session, so an eviction is O(1) on
+    average: each frees one entry at least. A client whose session was evicted gets the answer to an expired ticket on
+    its next 0-RTT and makes a new one: one 1-RTT handshake more, not a refusal.
+  - The reaper takes sessions by the time of their ticket: from the front of `Tickets`, those issued more than the
+    longest life of a ticket (`max(SecondsFrom, SecondsTo)`) and 2 min ago (`reapAfter`), skipping tickets whose session
+    is gone. Upstream's noted one ticket a minute in `Lasts` and took the sessions up to it; with that one evicted, it
+    would have taken them all. `Lasts` is gone.
+  - A 0-RTT handshake finds its session under the read lock and stores its key after: an eviction or the reaper can come
+    between. They mark the session `evicted` under the write lock, and a key for a session so marked is not counted, nor
+    kept; the handshake gets the answer to an expired ticket. Keys are counted under the read lock, so an eviction never
+    misses one.
+- Hooks in `proxy/vless/encryption/server.go`: the fields `issued`, `keys` and `evicted` of `ServerSession` and
+  `entries` of `ServerInstance`; `Lasts` removed; the reaper's body is `reapLocked`; in the 0-RTT path, `LoadOrStore` is
+  `addKey`, whose refusal takes the path of an expired ticket; in the 1-RTT path, the insertion is `addSession`.
+- The numbers are raycontrol's starting ones (`xhttp-a-v1` §9), constants in `sessions.go`: at an estimated 250 bytes an
+  entry, 16 MiB at most an instance. They hold for every transport, RAW too: an inbound whose clients hold more than
+  65,536 sessions and keys within a ticket's life sees more 1-RTT handshakes than before.
+- Tests: `proxy/vless/encryption/sessions_test.go` (`go test -race ./proxy/vless/encryption/`), handshakes of the fork's
+  client and server over a pipe in memory: 70,000 sessions added as the 1-RTT handshake adds them (as many real
+  handshakes take some 15 s) leave 65,536 entries, the oldest gone, and the client whose session was evicted gets the
+  answer to an expired ticket on 0-RTT, then makes a session with 1-RTT (eviction off: 70,002 entries); 1024 0-RTT
+  handshakes on a ticket pass, the 1025th gets the answer to an expired ticket (without the cap it passes), then 1-RTT
+  does, and a key seen is a replay; on a clock of the test's, with the three oldest sessions evicted, the last of them
+  the one upstream noted for the minute, the reaper at that minute leaves the others (upstream's takes them all), and
+  takes them at their time to the second; a session evicted by a hook between the lookup and the key: the handshake gets
+  the answer to an expired ticket and the count does not grow (without the mark it passes); handshakes at once on shared
+  tickets with evictions keep the count equal to the table.
 
 ## Who pins it
 
