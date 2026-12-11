@@ -395,11 +395,14 @@ func TestPreAuth429Stream(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	headers(1) // taken, and held
-	headers(3) // past the limit
 	dec := hpack.NewDecoder(4096, nil)
 	var status string
-	for {
+	// Stream 3 goes once stream 1's 200 is in: the server runs the handler of
+	// each stream in a goroutine of its own, so streams sent together may be
+	// counted in either order, and stream 1 would be the one past the limit.
+	// The 200 is written after stream 1 took its place.
+	headers(1) // taken, and held
+	for sent3 := false; ; {
 		f, err := fr.ReadFrame()
 		if err != nil {
 			t.Fatal("status ", status, ": ", err)
@@ -414,8 +417,22 @@ func TestPreAuth429Stream(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.StreamID != 3 {
+			if f.StreamID == 1 && !sent3 {
+				var status1 string
+				for _, h := range fields {
+					if h.Name == ":status" {
+						status1 = h.Value
+					}
+				}
+				if status1 != "200" || f.StreamEnded() {
+					t.Fatal("stream 1: status ", status1, ", ended ", f.StreamEnded())
+				}
+				headers(3) // past the limit
+				sent3 = true
 				continue
+			}
+			if f.StreamID != 3 {
+				t.Fatal("headers of stream ", f.StreamID)
 			}
 			for _, h := range fields {
 				if h.Name == ":status" {
